@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Which worker results can we keep? · ReTranslator prototype</title>
+<style>
+:root {color:#202e32;background:#fcfbf7;font:16px/1.45 system-ui,sans-serif;--ink:#075b59;--rule:#c5ceca;accent-color:var(--ink);scrollbar-color:var(--ink) transparent}
+::selection {color:white;background:var(--ink)}
+body {max-width:850px;margin:clamp(20px,4vw,54px) auto;padding:0 5vw}
+h1,h2,strong {font:normal 2.4rem/1.12 Georgia,serif;text-wrap:balance;margin:0 0 .6rem}
+h2 {font-size:1.55rem;margin-top:1.6rem} p {max-width:72ch;margin:.4rem 0 1rem}
+section {border-block:1px solid var(--ink);padding:1.1rem 0;margin-top:1.5rem}
+strong {font-size:1.9rem;color:var(--ink)}
+dl {display:grid;grid-template-columns:repeat(5,1fr);gap:1rem;margin:1rem 0 0}
+dt {font-size:.85rem;color:#465859}dd {margin:.2rem 0 0;font-weight:600;font-variant-numeric:tabular-nums}
+nav,div.actions {display:flex;flex-wrap:wrap;gap:.4rem}
+button {background:transparent;color:var(--ink);border:1px solid var(--rule);border-radius:5px;font:inherit;font-size:.93rem;padding:.54rem .8rem;cursor:pointer}
+button:hover {background:#e2eeea}button:focus-visible {outline:3px solid var(--ink);outline-offset:2px}
+nav {border-bottom:1px solid var(--rule);gap:0;margin-bottom:.8rem}
+nav button {border:0;border-bottom:3px solid transparent;border-radius:0}
+nav button[aria-pressed=true] {border-color:var(--ink);font-weight:700}
+#steps button:enabled {color:white;background:var(--ink)}#steps button:enabled:hover {background:#143f40}
+button:disabled {cursor:default;color:#566363;border-color:transparent}
+footer {margin-top:1.6rem;color:#465859;font-size:.85rem}
+@media(max-width:600px){dl {grid-template-columns:1fr 1fr}h1 {font-size:2rem}button {padding:.55rem .6rem}}
+</style>
+<h1>Which worker results can we keep?</h1>
+<p>Try a translation or an alias update. This offline prototype shows when the runner has enough evidence to pass the result to the next check.</p>
+<section aria-live="polite"><strong id="verdict"></strong><p id="reason"></p><dl id="facts"></dl></section>
+<h2>Change the evidence</h2>
+<div class="actions" id="free"></div>
+<p><label><input type="checkbox" id="allow"> Also accept validated sections after finalization</label></p>
+<h2>Walk through a case</h2>
+<nav aria-label="Cases" id="tabs"></nav>
+<p id="intro"></p><div class="actions" id="steps"></div>
+<footer>ReTranslator · Disposable simulation of one attempt. Each case starts fresh. The runner still needs to check the translation against the source.</footer>
+<script>
+const initial = {mode:'Translation', model:'As requested', result:'Missing', ended:false, exit:null, cut:false};
+const actions = {
+  'Receive prose':{mode:'Translation',result:'Final text'},
+  'Request aliases':{mode:'Aliases',result:'Missing'},
+  'Receive full update':{mode:'Aliases',result:'Valid object'},
+  'Receive sections':{mode:'Aliases',result:'Parts only'},
+  'Finalize valid sections':{mode:'Aliases',result:'Assembled object'},
+  'Omit required field':{mode:'Aliases',result:'Incomplete object'},
+  'Hit output limit':{cut:true}, 'Change model':{model:'Changed'},
+  'End run':{ended:true}, 'Exit 0':{exit:0}, 'Exit 4':{exit:4}, 'Reset':initial
+};
+function evaluate(s,allowSections) {
+  if (s.model !== initial.model) return ['Halt','The worker changed model. Check the provider settings before resuming.'];
+  if (s.cut) return ['Reject','The worker hit its output limit. Even a clean exit cannot restore the missing text.'];
+  if (s.exit === null) return ['Wait','The worker is still running. Keep the previous checkpoint.'];
+  if (s.exit !== 0) return ['Reject','The worker failed to return a valid result. Keep the previous checkpoint.'];
+  if (!s.ended) return ['Reject','The process exited without a terminal event.'];
+  if (['Missing','Parts only','Incomplete object'].includes(s.result)) return ['Reject','A complete, valid final result is missing.'];
+  if (s.result === 'Assembled object' && !allowSections) return ['Retry as one object','The sections form a valid update. The proposed runner accepts only a single full submission.'];
+  return ['Pass to next check',s.mode === 'Translation' ? 'Check the text for missing or reordered passages.' : 'Check the alias mappings against the source.'];
+}
+</script>
+<script>
+const cases = {
+ 'Prose':['Wait for both the terminal event and the exit code.','Receive prose','End run','Exit 0'],
+ 'Truncation':['A partial translation can arrive with exit code 0. Watch what happens after the limit.','Receive prose','Hit output limit','End run','Exit 0'],
+ 'One object':['The worker submits all alias mappings in a single valid result.','Receive full update','End run','Exit 0'],
+ 'Sections':['The worker submits individual fields and finalizes them. Should we also support this format?','Receive sections','Finalize valid sections','End run','Exit 0'],
+ 'Rejected update':['The worker submits the chapter number but omits the required aliases.','Receive sections','Omit required field','End run','Exit 4'],
+ 'Missing result':['A blank prompt with a required schema produced no worker run.','Request aliases','Exit 4']
+};
+const byId = id => document.getElementById(id);
+let state, selected, index;
+function render() {
+  const [verdict,reason] = evaluate(state,byId('allow').checked);
+  byId('verdict').textContent = verdict;
+  byId('reason').textContent = reason;
+  const fields = {'Model':state.model, [state.mode]:state.result, 'Output limit':state.cut?'Reached':'Clear', 'Terminal event':state.ended?'Received':'Missing', 'Exit code':state.exit ?? 'Running'};
+  byId('facts').replaceChildren();
+  for (const [label,value] of Object.entries(fields)) {
+    const pair = document.createElement('div');
+    for (const [tag,text] of [['dt',label],['dd',value]]) {
+      const node = document.createElement(tag); node.textContent = text; pair.append(node);
+    }
+    byId('facts').append(pair);
+  }
+}
+function button(group,text,click) {
+  const b = document.createElement('button'); b.textContent=text; b.onclick=click; byId(group).append(b); return b;
+}
+function start(name) {
+  state=initial; selected=name; index=0; render();
+  for (const tab of byId('tabs').children) tab.setAttribute('aria-pressed',tab.textContent===selected);
+  const [intro,...steps] = cases[name]; byId('intro').textContent=intro;
+  byId('steps').replaceChildren();
+  steps.forEach((action,i)=>{
+    const b=button('steps',`${i+1}. ${action}`,()=>{
+      state={...state,...actions[action]}; render(); b.disabled=true;
+      const next=byId('steps').children[++index];
+      if(next){next.disabled=false;next.focus()} else button('steps','Replay',()=>start(name)).focus();
+    }); b.disabled=i!==0;
+  });
+}
+for (const [name,patch] of Object.entries(actions)) button('free',name,()=>{
+  state={...state,...patch};render();byId('steps').replaceChildren();
+  byId('intro').textContent='Choose a case to reset the evidence and follow its steps.';
+  for (const tab of byId('tabs').children) tab.setAttribute('aria-pressed','false');
+});
+for(const name of Object.keys(cases)) button('tabs',name,()=>start(name));
+byId('allow').onchange=render;
+start('Prose');
+</script>
+</html>
