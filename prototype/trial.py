@@ -12,9 +12,8 @@ import sys
 import tempfile
 import time
 
-HERE = Path(__file__).resolve().parent
 SOURCE = Path('tmp/witch-cn-chapters-0001-0003.txt')
-SPANS = [(1, 25, 30), (2, 58, 68), (3, 130, 139)]
+SPANS = [(2, 69, 78), (3, 89, 97), (3, 108, 115)]
 SELECTOR = 'opencode-go/deepseek-v4.1-flash'
 OMP = shutil.which('omp')
 SETTINGS = {
@@ -33,7 +32,7 @@ JUDGE = '''Сопоставь два русских перевода трёх о
 
 Сначала оцени русскую прозу без опоры на оригинал. Насколько естественны синтаксис, ритм и диалог? Как звучат рассказчик и разные персонажи? Убедительны ли обращения, переходы между регистрами и повторы? Где прерывается погружение? Приведи точные цитаты удачных и слабых мест, укажи букву и отрывок. Сама по себе буквальность, длина или красочность преимущества не даёт.
 
-Проверь, где кончается повествование и начинается реплика. Сохранились ли паузы и смены говорящего? Отметь удачные и неудачные границы абзацев.
+Проверь, где кончается повествование и начинается реплика. Сохранились ли паузы и смены говорящего? Отметь удачные и неудачные границы абзацев. Проследи, кто совершает действие, что его вызывает и в каком порядке следуют слова и жесты. Укажи, где текст допускает несколько толкований. Оцени обращения в каждой сцене с учётом отношений конкретных собеседников.
 
 Затем независимо сверь каждый вариант с source.txt. Проверь каждый исходный абзац, включая места, где меняется деление на абзацы. Проверь детали, пропуски, домыслы, объяснения от переводчика, смену говорящего, неоднозначность, повторы, образы, термины и связность. Укажи китайскую цитату, её смысл по-русски, соответствующую русскую цитату или место пропуска, суть расхождения и его последствия. Если чтение спорно, укажи альтернативу. Допустимую перестройку фразы и личный вкус отдели от фактической ошибки.
 
@@ -177,12 +176,9 @@ if __name__ == '__main__':
     with ThreadPoolExecutor(3) as pool:
         drafts = dict(pool.map(translate, jobs))
     print('Worker wall seconds', round(time.monotonic()-start, 2))
-    key = dict(zip(('candidate_'+c for c in rng.sample('ABCDEFGHJKLMNPQRSTUVWXYZ', 2)), arms))
+    key = dict(zip(('candidate_'+c for c in rng.sample('ABCDEFGHJLNPQRSTUVWXYZ', 2)), arms))
     scenes = {'source':[list(p.values()) for p in passages]}
     for label in rng.sample(list(key), 2):
         scenes[label] = [drafts[key[label],i] for i in range(3)]
     print('review', bundle(out/'review', scenes), 'bytes')
-    reviews = [scenes]
     save(private/'key.json', json.dumps(key))
-    template = (HERE/'reader.html').read_text(encoding='utf-8')
-    save(out/'read.html', template.replace('/*BUNDLES*/[]', json.dumps(reviews, ensure_ascii=False).replace('<','\\u003c')))
