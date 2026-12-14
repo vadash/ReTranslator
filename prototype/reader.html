@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Слепое чтение · Прототип ReTranslator</title>
+<style>
+:root{color:#202e32;background:#fcfbf7;font:16px/1.45 system-ui,sans-serif;--ink:#075b59;--rule:#bdc9c5;scrollbar-color:var(--ink) transparent}
+::selection{color:white;background:var(--ink)}
+body{max-width:1140px;margin:clamp(20px,4vw,54px) auto;padding:0 5vw}
+h1{font:normal clamp(2rem,4vw,2.6rem)/1.12 Georgia,serif;margin:0;text-wrap:balance}
+p{max-width:72ch;margin:.6rem 0 1.3rem}nav,header{display:flex;flex-wrap:wrap;gap:.4rem}
+button{background:transparent;color:var(--ink);border:1px solid var(--rule);border-radius:5px;font:inherit;padding:.56rem .85rem;cursor:pointer}
+button:hover{background:#e2eeea}button:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+header button[aria-pressed=true]{background:var(--ink);color:white}
+nav{border-bottom:1px solid var(--rule);margin:1rem 0 .8rem;gap:0}
+nav button{border:0;border-bottom:3px solid transparent;border-radius:0}nav button[aria-pressed=true]{border-color:var(--ink);font-weight:700}
+#hint{color:#465859;margin:0 0 1rem}#steps{margin:0 0 1.4rem}
+article{columns:2;column-gap:4vw;border-top:1px solid var(--ink);padding-top:1rem}
+section{break-inside:avoid}section:only-child{column-span:all;max-width:70ch;margin:auto}
+h2{margin:0 0 .75rem;color:var(--ink);font:600 1rem system-ui,sans-serif}
+section p{font:1.18rem/1.55 Georgia,serif;margin:.5rem 0;overflow-wrap:anywhere}
+section[lang=zh]{column-span:all;border-top:1px solid var(--rule);margin-top:1.5rem;padding:1rem 0}section[lang=zh] p{line-height:1.75}
+@media(max-width:760px){article{columns:1}section+section{border-top:1px solid var(--rule);margin-top:1.2rem;padding-top:1rem}button{padding:.6rem}}
+</style>
+<h1>Слепое чтение</h1>
+<p>Какой перевод лучше передаёт авторский голос и смысл? Прочитайте оба текста, отметьте предпочтение или ничью и сверьте спорные места с оригиналом. В каждой паре свои буквы.</p>
+<header id="pairs"></header><nav id="scenes" aria-label="Отрывки"></nav>
+<p id="hint"></p><header id="steps"></header><article id="book" aria-live="polite"></article>
+<script>
+const drafts=/*BUNDLES*/[];
+const hints=['Как звучит пробуждение героя? Обратите внимание на ритм и повторы.', 'Где заканчиваются правила наследования и начинается ирония героя?', 'Как собеседники обращаются друг к другу? Слышна ли разница между их голосами?'];
+function view(pair,scene,step){
+  const texts=drafts[pair], names=Object.keys(texts).slice(1);
+  const choices=names.map(name=>'Вариант '+name.slice(-1));
+  const visible=step<2?[names[step]]:step===2?names:[...names,'source'];
+  return {choices:[...choices,'Сравнить оба','Сверить с оригиналом'],pages:visible.map(name=>({
+    title:name==='source'?'Оригинал':choices[names.indexOf(name)], lang:name==='source'?'zh':'ru',lines:texts[name][scene]
+  }))};
+}
+function element(tag,text){const node=document.createElement(tag);node.textContent=text;return node}
+function controls(id,labels,selected,choose){
+  const parent=document.getElementById(id),focus=parent.contains(document.activeElement);
+  parent.replaceChildren(...labels.map((label,i)=>{
+    const button=element('button',label);button.setAttribute('aria-pressed',i===selected);button.onclick=()=>choose(i);return button
+  }));
+  if(focus)parent.children[selected].focus({preventScroll:true});
+}
+function show(pair,scene,step){
+  const {choices,pages}=view(pair,scene,step);
+  controls('pairs',['Пара 1','Пара 2'],pair,i=>show(i,0,0));
+  controls('scenes',['Отрывок 1','Отрывок 2','Отрывок 3'],scene,i=>show(pair,i,0));
+  document.getElementById('hint').textContent=hints[scene];
+  controls('steps',choices,step,i=>show(pair,scene,i));
+  document.getElementById('book').replaceChildren(...pages.map(page=>{
+    const section=document.createElement('section');section.lang=page.lang;
+    section.append(element('h2',page.title),...page.lines.map(line=>element('p',line)));return section
+  }));
+}
+if(drafts.length)show(0,0,0);else document.getElementById('hint').textContent='Запустите trial.py и откройте файл read.html из папки с результатами.';
+</script>
+</html>
