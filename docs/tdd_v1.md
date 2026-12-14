@@ -107,7 +107,7 @@ flowchart TD
         export.py          # Publish the book and sample bundle
         constants.py       # Tunable thresholds
         prompts/           # Translation, memory, summary merge, repair, proofreading
-        contracts.py       # Typed memory and repair results
+        contracts.py       # Typed memory, repair and proofreading results
         config/overlay.yml # Pin omp retry, fallback and redaction settings
       tests/
         fixtures/
@@ -125,15 +125,16 @@ The skill ships one installable package. Resolve resources from the package and 
 For each behavior, write one failing test at an agreed seam below, observe the intended failure, implement the smallest change that passes, then run the affected tests. Keep SQLite and filesystem operations real in a temporary directory. Substitute recorded events at the external `omp` process seam for deterministic tests. Use live models separately for calibration. When an interface changes, update its callers and behavior tests in the same change. Remove obsolete assertions when retiring the old behavior.
 
 - **Preparation and seeding** — retained text, stable order, correct chapter alignment and a clear stop on an ambiguous import.
-- **Run, status and export** — reopen a disk workspace after interruption, resume at the correct pack and recover the readable book without duplicate text or lost glossary edits.
+- **Run, status and export** — reopen a disk workspace after interruption, resume at the correct pack (including mid-pack `draft` stages without re-running Call 1), and recover the readable book without duplicate text or lost glossary edits.
 - **Translation and proofreading** — preserve complete coverage, reject missing paragraphs, retain approved samples and skip finished reviews.
 - **Context selection** — fit the budget, honor user terms, prevent future information and avoid overlapping summaries.
 - **Worker invocation** — distinguish complete prose, accepted structured results, truncation, rate limits and unexpected failures.
 
 ### 3.5 Python dependencies
-- **Setup.** Use Python 3.12+ on Windows x64, `pyproject.toml`, `uv_build` and a committed `uv.lock`. Run `uv sync --locked --no-dev` from the skill directory at setup or after a dependency change. The first sync may need network access. Start the runner directly with the absolute path to `.venv/Scripts/python.exe`. No dependency resolution occurs during translation. See [uv sync](https://docs.astral.sh/uv/concepts/projects/sync/) and [virtual environments](https://docs.python.org/3/library/venv.html).
-- **Worker contracts.** Use [Pydantic v2](https://docs.pydantic.dev/latest/concepts/json_schema/) for structured results. Generate each JSON Schema once per runner session from its Python model, reuse the file for `--output-schema` and validate the assembled result locally with [strict typing](https://docs.pydantic.dev/latest/concepts/strict_mode/) and `extra='forbid'` throughout. Separately verify paragraph membership, glossary references and allowed changes against the current pack. Test nested schemas with the configured providers during calibration.
-- **Text.** Use Python [codecs](https://docs.python.org/3/library/codecs.html) for decoding. Respect a BOM and check strict UTF-8 first. For ambiguous legacy encodings, use [charset-normalizer](https://charset-normalizer.readthedocs.io/en/latest/api.html) to suggest candidates, then verify readable language and consistent chapter markers across samples. Decode the entire file strictly before import. Keep exact name matching and numeric chapter alignment. A fuzzy title score cannot establish that chapters in different languages match.
+- **Setup.** Use `requires-python = ">=3.12,<3.15"` with `.python-version 3.13` on Windows x64, `pyproject.toml`, `uv_build` and a committed `uv.lock`. The upper bound keeps prebuilt `pydantic-core` Windows wheels available. At setup or after a dependency change run `uv sync --locked --no-dev` from the skill directory (`--frozen --offline` once the lockfile and cache exist); the first sync may need network access. Launch via an absolute interpreter path without `cd`-ing (e.g. `.venv\Scripts\python.exe -m retranslator`), so caller-relative book paths resolve correctly. No dependency resolution occurs during translation. See [uv sync](https://docs.astral.sh/uv/concepts/projects/sync/) and [virtual environments](https://docs.python.org/3/library/venv.html).
+- **Worker contracts.** Use [Pydantic v2](https://docs.pydantic.dev/latest/concepts/json_schema/) for memory, repair and proofread results (`MemoryOut`, `RepairOut`, `ProofreadOut`). Generate each JSON Schema once per runner session from its Python model, reuse the file for `--output-schema` and validate the assembled result locally with [strict typing](https://docs.pydantic.dev/latest/concepts/strict_mode/) and `extra='forbid'` throughout. `omp` rewrites schemas per provider (Google strips `$ref`/`$defs`/`additionalProperties`/`min`/`max`/`pattern`/`format`; OpenAI-strict forces closed, all-required-nullable shapes and can fail open to non-strict), so never trust provider-side enforcement — local Pydantic validation is mandatory. Keep `Field(description=...)` terse to avoid `title`/`$defs` token bloat across 1,500 packs. Separately verify paragraph membership, glossary references and allowed changes against the current pack. Test nested schemas with the configured providers during calibration.
+- **Text.** Use Python [codecs](https://docs.python.org/3/library/codecs.html) for decoding. Probe in order: BOM → `utf-8-sig` → strict `utf-8` → `gb18030` (decode GBK-family bytes as GB18030 per WHATWG, never `gbk` first) → single-byte Cyrillic candidates scored by Russian-word/`Глава` plausibility (single-byte codecs never raise decode errors, so errors alone cannot disambiguate). Use [charset-normalizer](https://charset-normalizer.readthedocs.io/en/latest/api.html) only when probes tie; log candidates plus margin in `book_meta` and allow manual override. Decode the entire file strictly before import. Keep exact name matching and numeric chapter alignment. A fuzzy title score cannot establish that chapters in different languages match.
+- **Rejected / deferred.** `SQLAlchemy` and `APSW` add no durability over stdlib `sqlite3` here; `RapidFuzz` is unreliable for 2-char Chinese names and cross-language alignment; `pyahocorasick` waits for a measured glossary-matching bottleneck; `regex` adds unneeded fuzzy-CJK risk over stdlib `re`; `tiktoken` is model-specific and wrong for arbitrary `omp` providers; `Typer`/`Click`, `Tenacity` and `Jinja2` are unnecessary for the current CLI/retry/prompt surface. Revisit only with a measured failure.
 - **Development.** Use [pytest](https://docs.pytest.org/en/stable/explanation/goodpractices.html), [Ruff](https://docs.astral.sh/ruff/installation/) and [Hypothesis](https://hypothesis.readthedocs.io/) in the development group. Exercise Unicode cleanup, ordered coverage and budget limits with generated inputs. Keep argument parsing, file handling, process control, token estimates and SQLite in the standard library.
 
 ---
@@ -167,17 +168,17 @@ The readable book sits beside the original. Its suffix follows the saved target 
 
 ### 4.3 Core Relational Schema Blueprint
 1. `book_meta` holds book identity, title, author, source path, languages, pinned models, budgets, observed ratios and preparation metadata. Save the active range, `--review` and `--auto` choices, sample chapter IDs and approval state, current stage, pause reason and any quota reset time. Keep the number of newly completed chapters since the last scheduled backup.
-2. `chapters` uses `chapter_num` as the unique book-local source position. Keep the original heading, translated heading, section kind (`chapter` | `prologue` | `epilogue` | `extra` | `logical_section`), origin (`seed` | `generated`), translation status (`pending` | `in_progress` | `completed`), pack counts and the last published revision. Store imported prose intact at chapter level when paragraph alignment is unavailable.
+2. `chapters` uses `chapter_num` as the unique book-local source position. Keep the original heading, nullable `volume_heading` (distinguishes repeated chapter numbers across volumes, §5.2), translated heading, section kind (`chapter` | `prologue` | `epilogue` | `extra` | `logical_section`), origin (`seed` | `generated`), translation and proofreading status, pack counts, last published revision and `seeded_text` (full imported chapter prose; used only when paragraph alignment is unavailable, otherwise NULL). Build `<previous_translation>` from trailing `translations` rows when present; fall back to the tail of the previous chapter's `seeded_text`, split on blank lines, and label it as chapter-level seed context.
 3. `paragraphs`: `para_id` (PK, e.g. `C0255_P042`), `chapter_num`, `seq_in_chapter`, `source_text`, `pack_id`, `status` (`pending` | `translated` | `flagged` | `repaired`).
 4. `translations`: `para_id` (FK), `mapped_range_end` (nullable, supports explicit merged paragraphs), `translated_text`, `revision` (integer), `is_current` (boolean), `model_used`, `created_at` — preserves pre-repair versions for inspection/undo.
-5. `packs` holds `pack_id`, chapter, paragraph range, display part numbers, translation status (`pending` | `committed` | `failed`), current prose revision, nullable reviewed revision, usage, retries and last error. A pack is reviewed when the two revisions match. A split replaces only the uncommitted range. Keep committed IDs stable if display part numbers change.
-6. `glossary`: `entity_id` (PK), `type` (closed set: `character` | `place` | `organization` | `title` | `ability` | `item` | `concept` | `other`), `source` (unique normalized), `target`, `notes`, `gender`, `speech`, `address_rules`, `first_seen_chapter`, `last_seen_chapter`, `occurrences`, `locked` (boolean), `pinned` (boolean).
-7. `glossary_aliases`: `alias_id`, `entity_id` (FK), `source_alias` (unique), `target_alias`, `locked` (boolean).
-8. `character_facts`: `fact_id`, `entity_id` (FK), `chapter_num`, `fact_text`, `created_at` (append-only chapter-stamped timeline, e.g., Ch 1: *Fourth prince*, Ch 350: *Crowned king*).
-9. `glossary_conflicts`: `conflict_id`, `pack_id`, `chapter_num`, `entity_id` (nullable), `source_term`, `expected_target`, `observed_target`, `reason`, `status` (`open` | `resolved`).
-10. `summaries`: `summary_id`, `level` (`-1` temp part summary | `0` chapter | `1+` compressed), `start_chapter`, `end_chapter`, `summary_text`, `token_count`, `is_active_head` (boolean — whether currently unmerged at top of tree; **all** historical summaries remain permanently stored in SQLite), `parent_summary_id` (nullable).
+5. `packs` holds `pack_id`, chapter, paragraph range, display part numbers, translation status (`pending` | `draft` | `committed` | `failed`), `draft_stage` (nullable: `awaiting_memory` | `awaiting_repair`), `draft_payload` (nullable JSON: accepted Call 1 prose, input hashes, attempts; also caches the accepted `MemoryOut` and completed repair decisions when `awaiting_repair` so interruption between Call 2 and Call 3 never re-runs `--cheap-model`), current prose revision, nullable reviewed revision, `sample_batch_id` (nullable), usage, retries and last error. A `draft` pack holds validated-but-uncommitted prose; it never touches `translations.is_current` until Call 2/3 pass. A pack is reviewed when the two revisions match. A split replaces only the uncommitted range. Keep committed IDs stable if display part numbers change.
+6. `glossary`: `entity_id` (PK), `type` (closed set, §7.1), `source` (unique normalized), `target` (effective target), `base_target` (underlying automatic/seeded target; NULL when entry exists only via override), `base_notes`, `base_origin` (`auto` | `seed` | NULL), `notes` (effective notes), `gender`, `speech`, `address_rules`, `first_seen_chapter`, `last_seen_chapter`, `occurrences`, `origin` (`auto` | `seed` | `override`), `origin_chapter_num` (nullable), `origin_pack_id` (nullable), `sample_batch_id` (nullable), `locked` (boolean), `pinned` (boolean). The effective `target` equals the override when one exists; removing the override restores `base_target` and `base_origin`. New override-only terms default to `type=other` unless the TSV supplies an explicit closed-set type.
+7. `glossary_aliases`: `alias_id`, `entity_id` (FK), `source_alias` (unique), `target_alias`, `base_target_alias` (nullable), `base_origin` (nullable), `origin`, `origin_chapter_num` (nullable), `origin_pack_id` (nullable), `sample_batch_id` (nullable), `locked` (boolean).
+8. `character_facts`: `fact_id`, `entity_id` (FK), `chapter_num`, `fact_text`, `origin` (`auto` | `seed`), `origin_pack_id` (nullable), `sample_batch_id` (nullable), `created_at`.
+9. `glossary_conflicts`: `conflict_id`, `pack_id`, `chapter_num`, `entity_id` (nullable), `source_term`, `expected_target`, `observed_target`, `reason`, `sample_batch_id` (nullable), `status` (`open` | `resolved`).
+10. `summaries`: `summary_id`, `level` (`-1` temp part summary | `0` chapter | `1+` compressed), `start_chapter`, `end_chapter`, `summary_text`, `token_count`, `is_active_head` (boolean), `origin_pack_id` (nullable), `sample_batch_id` (nullable), `parent_summary_id` (nullable). All rows are retained; sample rejection deletes only rows bearing the rejected `sample_batch_id`.
 11. `chapter_entities`: `(chapter_num, entity_id)` indexed join table populated by the memory manager for relational historical lookup.
-12. `review_queue`: `issue_id`, `pack_id`, `para_id`, `issue_type`, `severity`, `source_stage` (`structural` | `statistical` | `semantic` | `repair_escalated`), `reason`, `status` (`open` | `resolved`).
+12. `review_queue`: `issue_id`, `pack_id`, `para_id`, `issue_type`, `severity` (`blocking` | `advisory`), `source_stage` (`structural` | `statistical` | `semantic` | `repair_escalated`), `reason`, `sample_batch_id` (nullable), `status` (`open` | `resolved`).
 
 A pack-level issue can omit `para_id`. Classify issues as blocking when coverage, completion or validation fails, and advisory when valid prose has a quality or terminology concern. The queue records issues independently of full proofreading progress. Keep one current revision per translated span. Every source paragraph belongs to exactly one current span after translation. A merged span cannot cross a pack boundary.
 
@@ -190,12 +191,12 @@ A pack-level issue can omit `para_id`. Classify issues as blocking when coverage
 
 ### 4.5 Durability and restart
 - Each book has one writer. Keep its database and journal together on a local disk. Use [SQLite rollback journaling](https://sqlite.org/pragma.html#pragma_journal_mode) with `journal_mode=DELETE`, [`synchronous=EXTRA`](https://sqlite.org/pragma.html#pragma_synchronous) and `foreign_keys=ON` on each writer connection. This favors durable commits over write throughput. Power-loss protection depends on the filesystem and storage device honoring flushes.
-- Keep model calls and file exports outside write transactions. In one short explicit transaction, save the accepted translation revisions, glossary changes, conflicts, issues, facts, summaries, entity links and pack progress. Mark the chapter complete in the same commit as its final pack. A later summary merge replaces its active heads in one transaction. On a write error roll back, report the failure and halt without advancing.
+- Keep model calls and file exports outside write transactions. Open the writer with `sqlite3.connect(..., autocommit=True)`, set `journal_mode=DELETE`, `synchronous=EXTRA`, `foreign_keys=ON`, `busy_timeout=5000`, and assert each PRAGMA result at open (SQLite silently ignores PRAGMA typos; `synchronous`/`foreign_keys` are per-connection and not persisted). Use explicit `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`; never rely on legacy implicit `BEGIN` or `executescript()` implicit commits. When Call 1 prose passes structural validation, save it as a `draft` pack (`draft_payload` + `draft_stage`) in its own short transaction without touching `translations.is_current`. Retry Call 2/Call 3 from the draft after interruption without re-paying Call 1. In one short explicit commit transaction, promote the draft to translation revisions plus glossary changes, conflicts, issues, facts, summaries, entity links and pack progress, then clear the draft fields. Mark the chapter complete in the same commit as its final pack. A later summary merge replaces its active heads in one transaction. On a write error roll back, report the failure and halt without advancing.
 - After a reboot, let SQLite [recover its journal](https://sqlite.org/atomiccommit.html) on open. Resume from committed state. A model call that finished before a lost commit can repeat. A committed result must never apply twice. Test reopening a real file after killing a writer before commit and after commit but before export. Process termination tests exercise recovery logic and cannot simulate a disk losing power.
 - Publish generated files through temporary files in the destination directory. Flush, sync, close and [replace](https://docs.python.org/3/library/os.html#os.replace) each target. After replacement, record publication in SQLite. If interrupted or locked, preserve committed work, report the affected path and finish the export on resume or explicit export without inference. Keep the previous public text of a chapter available until its replacement passes §8.3.
 
 ### 4.6 Rotating backups
-Use [`sqlite3.Connection.backup()`](https://docs.python.org/3/library/sqlite3.html#sqlite3.Connection.backup) after each 50 newly completed chapters and before importing an existing translation, importing a bulk glossary or regenerating previously translated prose. Count each chapter once, including seeds. Retries, re-exports, replacement samples and proofreading never increment the count. A one-off backup leaves the scheduled count intact.
+Use [`sqlite3.Connection.backup()`](https://docs.python.org/3/library/sqlite3.html#sqlite3.Connection.backup) after each 50 newly completed chapters and before importing an existing translation, importing a bulk glossary or regenerating previously translated prose. Count each chapter once, including seeds. Retries, re-exports, replacement samples and proofreading never increment the count. A one-off backup leaves the scheduled count intact. Importing 200 seeded chapters takes one pre-import backup and resets the post-import counter to `0`. Run `PRAGMA integrity_check` and `PRAGMA foreign_key_check` on each backup copy before renaming it into `backups/` and pruning.
 
 Write a uniquely named snapshot under `backups/` through a temporary database. Close and publish it before pruning older snapshots. Retain the latest three successful backups across all triggers. If a backup fails, preserve earlier copies, report the error and pause before continuing the affected operation. A local snapshot covers the database only. Preserve the original TXT, user overrides and style file separately.
 
@@ -213,11 +214,11 @@ Write a uniquely named snapshot under `backups/` through a temporary database. C
 
 ### 5.1.1 Existing translations and sample approval
 - `--seed existing.ru.txt` imports existing translations. Align chapters by number, order and heading. If alignment remains uncertain, pause for the user even with `--auto`. Preserve imported prose and mark it as seeded. Extract terms and summaries through the cheap model in source order. Checkpoint each import with its memory. Include these chapters in the readable book and skip translation, repair, regeneration and proofreading for them.
-- Save the first up to three untranslated chapter IDs in the selected range before the first sample call. A restart uses that same selection. Run the normal pipeline including any requested proofreading. If all chapters are seeded, omit the sample.
+- Save the first up to three untranslated chapter IDs in the selected range before the first sample call. Snapshot `book.db` to `sample/presample.db` via `Connection.backup()` at the same time. A restart uses that same selection. Run the normal pipeline including any requested proofreading. If all chapters are seeded, omit the sample.
 - Export three matching UTF-8 files under `sample/`. `original.txt` contains cleaned source prose, `translation.txt` contains readable target prose and `glossary.tsv` contains relevant terms and aliases. Use matching chapter numbers. Keep temporary worker markers out of both texts.
-- The Manager always presents the bundle paths, a target-language excerpt, term choices, usage and a copyable evaluation prompt in the target language. Ask the reviewer to quote and explain mistranslations or omissions, separate accuracy from stylistic preference and suggest terminology or style changes. The user controls external sharing. No extra model call or upload is required.
+- The Manager always presents the bundle paths, a target-language excerpt, term choices, usage and a copyable evaluation prompt in the target language. Use this prompt shape: compare `original.txt` against `translation.txt` with `glossary.tsv` chapter by chapter; quote the original passage, explain its meaning, quote the current translation and propose a correction; separate factual errors from stylistic preferences; finish with reusable glossary/`style.md` corrections; **do not rewrite the entire sample**. The user controls external sharing and pastes any external critique back into `omp`; the Manager converts accepted items into `glossary-overrides.tsv` + `style.md` updates and regenerates the sample under Q66. No extra model call or upload is required.
 - When more chapters remain, wait for approval unless `--auto` is active. Reuse approved chapters. If the sample completes the range, present the bundle and finish. A pending approval survives restart.
-- On rejection, back up the database and regenerate the whole saved sample using the revised instructions. Start from the pre-sample memory plus seed data and user overrides. Stage the replacement separately. Keep the previous sample and its derived state available until every replacement chapter and file is ready. Switch the active sample, prose, glossary contributions, facts, summaries and issues together in SQLite. Publish the matching bundle before presenting it. If interrupted during publication, rebuild all three files from the active sample before returning their paths.
+- On rejection, take the §4.6 backup, then clone `sample/presample.db` plus current overrides and `style.md` into `sample/staging.db`. Regenerate the whole saved sample there with a fresh `sample_batch_id`; live `UNIQUE` constraints in `book.db` are never touched mid-regeneration, and a crash leaves the active Batch 1 intact. When all replacement chapters and bundle files validate, swap in one `BEGIN IMMEDIATE` transaction on `book.db`: delete Batch 1 rows by `sample_batch_id` where present (glossary, aliases, facts, conflicts, summaries, packs, review queue); replace `translations` and `chapter_entities` rows by `chapter_num IN sample_chapters` (these tables carry no `sample_batch_id`); reconcile pre-sample entity counters and `last_seen_chapter` from staging (Batch 1 may have advanced them); insert the staged Batch 2 rows, then publish the matching bundle. If interrupted during publication, rebuild all three files from the active sample before returning their paths. Delete `sample/staging.db` after a successful swap; on resume, delete any stale `sample/staging.db` left by an interrupted regeneration before starting fresh. Delete `sample/presample.db` once the sample is approved.
 
 ### 5.2 Immutable Paragraph & Chapter Identity
 - Assign IDs in source order after cleanup. Use stable book-local section and paragraph positions (`C0255_P042`). Preserve printed chapter numbers and volume headings separately. Repeated headings in different volumes remain distinct. Resolve ranges against the prepared chapter list and show the corresponding headings when numbering is ambiguous. Splitting or regenerating a pack never renumbers its paragraphs.
@@ -273,7 +274,7 @@ Write a uniquely named snapshot under `backups/` through a temporary database. C
 5. **Commit and publish.** Commit each translation pack with its derived data (§4.5). After the last pack, finish any required proofreading (§8.3), compress history if needed, then publish the chapter and generated glossary. Only then advance to the next chapter or wait for sample approval.
 
 ### 6.1.1 Russian literary defaults
-Restore plausible Western spellings for Western fantasy names and use Palladius transcription for Chinese names. Follow Russian dialogue punctuation with em dashes, «…» and nested „…“. Use ё consistently. Choose titles, honorifics and ты/вы according to relationship, status and voice. Render thoughts naturally, use familiar metric equivalents where appropriate, and preserve idiomatic meaning, imagery, profanity and deliberate repetition. Smooth awkward syntax without deleting detail. Put these defaults in the Russian translation instructions and book-specific exceptions in `style.md`.
+Restore plausible Western spellings for Western fantasy names and use Palladius transcription for Chinese names. Never automatically Westernize genuinely Chinese names or settings to fit a Western-fantasy template. Follow Russian dialogue punctuation with em dashes, «…» and nested „…“. Use ё consistently. Choose titles, honorifics and ты/вы according to relationship, status and voice. Render thoughts naturally, use familiar metric equivalents where appropriate, and preserve idiomatic meaning, imagery, profanity and deliberate repetition. Smooth awkward syntax without deleting detail. Put these defaults in the Russian translation instructions and book-specific exceptions in `style.md`.
 
 ### 6.2 Prompt Structure (`1 System + 1 User Message`, Markdown + XML)
 - **System prompt (`--system-prompt prompts/<role>.md`):** Static Markdown rules for role, literary objectives, glossary/declension rules, context interpretation (summaries/previous prose are reference only; translate *only* `<source>`), and output contract.
@@ -379,6 +380,13 @@ CHAR_RATIO_WARN_HIGH = 1.50
 
 REPAIR_CONTEXT_PARAGRAPHS = 2
 MAX_REPAIR_CALLS_PER_PACK = 3
+MAX_TRANSIENT_RETRIES = 5
+MAX_STRUCTURAL_RETRIES = 2
+MAX_SCHEMA_RETRIES = 2
+PACK_WALL_TIMEOUT_SECONDS = 600  # --max-time 10m; subprocess timeout adds 60s grace (660s)
+
+BACKUP_INTERVAL_CHAPTERS = 50
+BACKUP_RETENTION_COUNT = 3
 ```
 
 ---
@@ -400,10 +408,10 @@ MAX_REPAIR_CALLS_PER_PACK = 3
   - `ESCALATE` → record in `review_queue` and continue (`Q34`: unresolved *semantic* warnings escalate & proceed; unresolved *structural* failures stop execution).
 
 ### 8.3 Optional full proofreading (`--review`)
-After translating a chapter, proofread its generated packs in order before publishing it or translating the next chapter. Use `--repair-model` to check awkward phrasing, calques, register, voice and literary flow against the source. Use a full pack budget for this pass. The three-call cap applies only to targeted repairs. Sample approval and targeted repair leave proofreading status unchanged.
+After translating a chapter, proofread its generated packs in order before publishing it or translating the next chapter. Use `--repair-model` via structured output: `proofread.md` system prompt plus `--output-schema` for a `ProofreadOut` result (`contracts.py`). The model returns either unchanged prose (marked reviewed) or `REPLACE` spans **only for changed paragraphs** — never re-emit unchanged paragraphs, or a full-pack echo risks `stopReason: "length"` under `--output 16k` — plus `memory_updates` (new/changed terms, facts, conflicts, summary patch). Never return bare prose on this pass; an output without a valid structured result is a schema failure retried under `MAX_SCHEMA_RETRIES`. Use a full pack budget for this pass. The three-call cap applies only to targeted repairs. Sample approval and targeted repair leave proofreading status unchanged.
 
 - Select translated packs whose reviewed revision differs from their current revision or is absent. Skip seeded chapters. `--review` on an already translated range performs the remaining proofreading even if translation is complete.
-- Validate paragraph coverage and refresh affected memory before accepting edits. In one transaction save revisions, any memory changes and the reviewed revision of the **resulting** prose. An unchanged pack also counts as reviewed. A failed attempt leaves the marker unchanged.
+- Validate paragraph coverage on any `REPLACE` text, then apply its `memory_updates` through the same additive-only glossary rules as Call 2 (§7.1). In one transaction save revisions, any memory changes and the reviewed revision of the **resulting** prose. An unchanged pack also counts as reviewed. A failed attempt leaves the marker unchanged.
 - A chapter is reviewed when every generated pack is current. Resume unfinished proofreading before selecting a later chapter. During standalone review, keep previously published prose visible until the whole chapter passes. Use the polished ending for subsequent translation.
 - Explicit regeneration creates a fresh revision for the affected packs. Later glossary or style edits alone leave completed reviews intact.
 
@@ -437,7 +445,8 @@ After translating a chapter, proofread its generated packs in order before publi
       "--cwd", isolated_empty_dir,
       "--max-time", "10m",
       "--model", pinned_model_id,
-      # plus "--output-schema", schema_path ONLY for memory/repair JSON calls
+      # plus "--output-schema", schema_path ONLY for memory/repair/proofread JSON calls
+      # (summary_merge returns plain prose, no --output-schema)
   ]
   subprocess.run(argv, input=user_prompt.encode("utf-8"), capture_output=True, shell=False, timeout=660)
   ```
@@ -469,7 +478,7 @@ The runner works on one stage at a time. Reject incomplete or invalid worker out
 | Network timeout or transient 5xx | Retry the failed call within the transient retry limit | Halt and preserve diagnostics when exhausted |
 | Truncated translation | Split the uncommitted pack at a paragraph boundary | Halt if a single paragraph cannot fit |
 | Missing, repeated, empty or reordered paragraphs | Retry the translation within its structural retry limit, then split | Halt if no smaller valid pack exists |
-| Missing or invalid structured result, failed summary or invalid proofreading output | Retry only that stage with its input preserved | Halt on exhausted retries. Leave previous prose, summary heads and review markers intact |
+| Missing or invalid structured result, failed summary or invalid proofreading output | Retry only that stage from the saved draft/input | Halt on exhausted retries. Leave the draft, previous prose, summary heads and review markers intact for resume |
 | Valid prose with localized quality issues | Group adjacent passages and attempt targeted repair | Keep or replace validated text. Queue escalations and any passages remaining after three repair calls, then continue |
 | Terminology conflict | Keep the authoritative mapping and record the conflict | Continue with valid prose |
 | Database write, backup or publication failure | Follow §4.5–4.6. Stop at the failed operation | Resume from durable state, including pending exports |
@@ -490,26 +499,26 @@ Pass exact `omp` selectors (including optional `:effort[:speed]` suffixes); **no
 - **Model flags (`Q42`):**
   - `--translation-model <id>` — required when initializing a new book; persisted in `book.db`.
   - `--cheap-model <id>` — memory extraction, summaries, compression, semantic issue scan (defaults to `--translation-model`).
-  - `--repair-model <id>` — targeted auto-repair (defaults to `--translation-model`).
-- **Translation options** include `--to <lang>` (default `ru`), `--input <budget>` (default `16k`), `--output <budget>` (default `16k`), `--chapters <range>`, `--seed <file>`, `--auto` (skip sample approval) and `--review` (§8.3).
+  - `--repair-model <id>` — targeted auto-repair and proofreading (defaults to `--translation-model`).
+- **Translation options** include `--to <lang>` (default `ru`), `--input <budget>` (default `16k`), `--output <budget>` (default `16k`), `--chapters <range>`, `--seed <file>` (chapter prose, §5.1.1), `--seed-glossary <file>` (starting TSV: `source`, `target`, optional closed-set `type` defaulting to `other`, optional `notes`; populates the `seed` base layer, never copied into `glossary-overrides.tsv`), `--auto` (skip sample approval) and `--review` (§8.3). Both seed inputs are validated before any import; failures pause with file/row diagnostics and leave prior state intact.
 
 ### 10.2 Chapter Selection and Resume (`Q2`, `Q38`, `Q39`, `Q46`)
 - `/retranslator witch.txt` initializes a new book with the required translation model or resumes an existing book with its saved settings. No `--resume` flag is needed. Check for a live service first and report its progress without replacing it. Inspect saved failures before restarting a halted run. If sample approval is pending, present the saved bundle again.
 - `--chapters 101-150` selects chapters 101 through 150 inclusive. Warn when starting mid-book without prior memory. Preserve chapter and paragraph IDs. An explicit range replaces the saved selection. Skip committed translations while still checking for pending proofreading and publication.
 - Resume the earliest unfinished stage in the saved range with its saved options. A completed range followed by a bare invocation continues with the remaining book in source order. For a standalone `--review` without a range on a completed book, select all eligible generated chapters. Report completion and the output path when no work remains. Never repeat preparation or committed packs on normal resume.
 - `/retranslator status witch.txt` reports progress, model choices, usage, warnings and any reason for waiting.
-- `/retranslator pause witch.txt` stops after the current pack commits.
+- `/retranslator pause witch.txt` writes an atomic `pause.request` sentinel file in the workspace (Manager-owned; runner never writes it). The runner polls the sentinel **between packs** and during quota-cooldown sleeps — never mid-pack — so an in-flight pack always finishes its commit before the runner exits paused and records `pause` in `book_meta`. On resume the Manager verifies no live runner process is still exiting (via `proc://`/service status) before deleting the sentinel. The Manager never writes `book.db` while the runner is live, so the single-writer invariant (§4.5) holds.
 - `/retranslator export witch.txt` rebuilds the readable book and full glossary from committed, publishable revisions. Route publication through the active runner if it is live.
 
 ### 10.3 User edits and glossary ownership
 - `glossary.tsv` is a generated view of all effective mappings. `sample/glossary.tsv` covers the sample only. Both can be replaced on export.
-- `glossary-overrides.tsv` and `style.md` belong to the user. The Manager can edit them at the user's direction. Load both before the first pack and between packs. Accept a starting glossary in the overrides format with `source`, `target` and optional `notes` columns in UTF-8 TSV.
-- Apply valid overrides together as a locked layer above discovered and seeded mappings. Retain the underlying entries so removing an override reveals the previous mapping. For conflicting duplicate keys or invalid rows, report the file and row and pause with the prior valid mappings intact. Apply corrections after reload.
+- `glossary-overrides.tsv` and `style.md` belong to the user. The Manager can edit them at the user's direction. Load both before the first pack and between packs. Overrides format (UTF-8 TSV): `source`, `target`, optional closed-set `type` (defaults to `other` for new terms), optional `notes`; same columns as `--seed-glossary`, which instead populates the `seed` base layer.
+- Apply valid overrides together as a locked layer above discovered and seeded mappings. Retain the underlying entries so removing an override reveals the previous mapping. For conflicting duplicate keys or invalid rows, report the file and row and pause with the prior valid mappings intact. Apply corrections after reload. Removing an override-only term (`base_origin IS NULL`) that already has `chapter_entities` or `character_facts` links must not raw-delete under `foreign_keys=ON`; mark it inactive/unlocked instead, preserving history while excluding it from future matching and exports.
 - Explicit terminology wins over general style guidance. Book style takes precedence over language defaults. Changes apply to future work and preserve existing prose and completed reviews.
 
 ---
 
-## 11. Decision Ledger (Rounds 1–4 + Inline Revisions)
+## 11. Decision Ledger (Rounds 1–7, Q1–Q69)
 
 | ID | Topic | Status | Final Position |
 | :--- | :--- | :--- | :--- |
@@ -550,7 +559,39 @@ Pass exact `omp` selectors (including optional `:effort[:speed]` suffixes); **no
 | **Q34** | Unresolved issues | **Settled** | Semantic warnings escalate to `review_queue` & continue; structural failures halt/retry |
 | **Q35** | Canonical store | **Settled** | `book.db` is authoritative; TXT is generated |
 | **Q36** | Workspace dir | **Settled** | `<book>.retranslator/` sibling directory per book (§4.1) |
-| **Q37** | Background run | **Researched → Q38** | Verified `omp` `persist` service mode survives interactive exit (Windows terminal job-object caveat to test) |
+| **Q37** | Background run | **Superseded by Q49–Q51** | Named `persist` service; resume/pause/status/export via §10.2 |
+| **Q38** | Persistent execution | **Settled** | Launch runner as named `persist` service; user may close interactive `omp` |
+| **Q39** | Unexpected errors | **Settled** | Automate known retries/pauses; halt on unknown errors with diagnostics for next Manager run |
+| **Q40** | Context allocation | **Settled** | Soft geometric memory priority; 4 protected L0s; 500-tok recall cap; no parent+descendant overlap; central constants |
+| **Q41** | Prompt format | **Settled** | Static Markdown system prompt + dynamic XML/Markdown stdin per role |
+| **Q42** | Model CLI args | **Settled** | `--translation-model` (required for new books), `--cheap-model`, `--repair-model` (default to translation model) |
+| **Q43** | Hybrid preparation | **Settled** | Manager inspects each TXT; bundled helpers or book-specific `prepare.py` |
+| **Q44** | Source cleanup | **Settled** | Strip ads/TOC/nav/synopsis; keep narration+dialogue; drop author/translator commentary |
+| **Q45** | Chapter independence | **Settled** | One pack per chapter by default; split oversized only; never merge short chapters |
+| **Q46** | Chapter range | **Settled** | `--chapters 1-10`; starting mid-book warns; IDs stable |
+| **Q47** | Sample approval | **Settled** | Translate ≤3 chapters, present 3-file bundle (§5.1.1); wait unless `--auto` |
+| **Q48** | Preparation autonomy | **Settled** | No setup questionnaire; ask only on consequential ambiguity; `--auto` retains ambiguous passages |
+| **Q49** | Resume by default | **Settled** | Bare invocation resumes saved range/stage; no `--resume` flag |
+| **Q50** | Resume + ranges | **Settled** | Preserve original range until complete; then continue with remaining book |
+| **Q51** | Runtime commands | **Settled** | `status`/`pause`/`export` + range selection (§10.2) |
+| **Q52** | Output location | **Settled** | Readable `.ru.txt` beside the original |
+| **Q53** | Russian defaults | **Settled** | Opinionated literary conventions (§6.1.1); no auto-Westernization of Chinese names/settings |
+| **Q54** | Existing seeding | **Settled** | `--seed` aligns chapters, preserves prose, bootstraps memory (§5.1.1) |
+| **Q55** | User edits | **Revised → Q67** | Live `glossary.tsv`/`style.md` edits → split ownership (§10.3) |
+| **Q56** | Proofreading pass | **Settled** | Optional `--review` distinct from targeted repair (§8.3) |
+| **Q57** | Token estimation | **Settled** | Offline heuristic + empirical calibration; no mandatory tokenizer dep |
+| **Q58** | Python management | **Settled** | Python `>=3.12,<3.15`, `.python-version 3.13`, `uv` + `src/` layout + `uv.lock` |
+| **Q59** | Runtime deps | **Settled** | Pydantic v2 + charset-normalizer; stdlib otherwise |
+| **Q60** | Dev tools | **Settled** | pytest + Ruff + Hypothesis |
+| **Q61** | TDD + seams | **Settled** | Agreed seams in §3.4; red-green per behavior; real SQLite/tmp dirs |
+| **Q62** | SQLite durability | **Settled** | `DELETE` + `EXTRA`, one writer, short explicit transactions (§4.5) |
+| **Q63** | Backups | **Settled** | Rotating `Connection.backup()` snapshots (§4.6) |
+| **Q64** | Review checkpoints | **Settled** | Once per translation revision; per-pack checkpoint (§8.3) |
+| **Q65** | Review order | **Settled** | Proofread each chapter before publishing/next chapter |
+| **Q66** | Sample regen | **Settled** | Regenerate whole saved sample on rejection (§5.1.1) |
+| **Q67** | Glossary sync | **Settled** | `glossary.tsv` generated; `glossary-overrides.tsv` user-owned (§10.3) |
+| **Q68** | Seeded proofreading | **Settled** | Seeded chapters excluded from proofreading/regeneration |
+| **Q69** | External eval | **Settled** | Always include copyable target-language prompt with bundle (§5.1.1) |
 
 ---
 
@@ -560,4 +601,6 @@ Pass exact `omp` selectors (including optional `:effort[:speed]` suffixes); **no
 3. **3-Chapter Fixture Experiments (`tmp/chapters-0001-0003.txt`):**
    - Run `Q24` A/B test (`[Cxxxx_Pxxx]` markers vs unmarked prose) to evaluate prose quality vs alignment reliability.
    - Measure actual ZH → RU character and token expansion ratios, memory-JSON output quality, startup latency per `omp` call, and glossary growth rate to calibrate `constants.py`.
-4. **Skill Creation & Eval Loop (`skill-creator`):** Draft `.omp/commands/retranslator.md`, `.omp/skills/retranslator/`, save `evals/evals.json`, run parallel with-skill vs baseline test prompts, grade/benchmark (`aggregate_benchmark`), review via `generate_review.py`, iterate, and optimize `SKILL.md` description triggering.
+4. **Python package via TDD (§3.4):** Build the agreed seams with red-green cycles, real temp SQLite/filesystem fixtures, recorded `omp` streams, and the §4.5 killed-writer crash-recovery test plus `DELETE+EXTRA` PRAGMA assertions.
+5. **Optional Q12 pre-scan comparison:** A/B lazy incremental extraction against a 5–10 chapter hybrid pre-scan on glossary quality and continuity, only if the fixture runs suggest a gap.
+6. **Skill Creation & Eval Loop (`skill-creator`):** Draft `.omp/commands/retranslator.md`, `.omp/skills/retranslator/`, save `evals/evals.json`, run parallel with-skill vs baseline test prompts, grade/benchmark (`aggregate_benchmark`), review via `generate_review.py`, iterate, and optimize `SKILL.md` description triggering.
