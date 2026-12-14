@@ -86,13 +86,13 @@ def worker(name, role, selector, instructions, prompt, schema=None):
                 '--no-tools', '--no-session', '--no-rules', '--no-context-files', '--no-skills',
                 '--no-title', '--no-prewalk', '--offline', '--no-extensions', '--cwd', cwd,
                 '--config', str(overlay), '--system-prompt', str(system),
-                '--append-system-prompt', '', '--max-time', '480']
+                '--append-system-prompt', '', '--max-time', '1200']
         if schema:
             contract = Path(cwd, 'schema.json')
             save(contract, json.dumps(schema))
             args += ['--output-schema', str(contract), '--output-schema-mode', 'strict']
         start = time.monotonic()
-        run = subprocess.run(args, cwd=cwd, input=prompt.encode(), capture_output=True, timeout=500)
+        run = subprocess.run(args, cwd=cwd, input=prompt.encode(), capture_output=True, timeout=1260)
         row.update(seconds=round(time.monotonic()-start, 2), exit=run.returncode)
     events = [json.loads(line) for line in run.stdout.split(b'\n') if line.strip()]
     types = [e['type'] for e in events]
@@ -101,6 +101,7 @@ def worker(name, role, selector, instructions, prompt, schema=None):
                terminal=[e.get('isTerminal') for e in events if e['type']=='agent_end'],
                changes=[t for t in types if 'fallback' in t or 'retry' in t or 'model_change' in t],
                usage=[{k:m.get('usage', {}).get(k) for k in ('input','output','cacheRead','cacheWrite','totalTokens')} for m in messages])
+    row['errors'] = [m.get('errorMessage') for m in messages if m.get('stopReason')=='error']
     save(private/(name+'.json'), json.dumps(row))
     if row['changes'] or any(s != selector for s in row['served']):
         raise RuntimeError('Unexpected worker identity or retry event')
