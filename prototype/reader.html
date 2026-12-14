@@ -23,12 +23,12 @@ section[lang=zh]{column-span:all;border-top:1px solid var(--rule);margin-top:1.5
 @media(max-width:760px){article{columns:1}section+section{border-top:1px solid var(--rule);margin-top:1.2rem;padding-top:1rem}button{padding:.6rem}}
 </style>
 <h1>Слепое чтение</h1>
-<p>Какой перевод лучше передаёт авторский голос и смысл? Прочитайте оба текста, отметьте предпочтение или ничью и сверьте спорные места с оригиналом. В каждой паре свои буквы.</p>
-<header id="pairs"></header><nav id="scenes" aria-label="Отрывки"></nav>
+<p>В каком переводе естественнее звучат рассказчик и герои? Прочитайте оба варианта по очереди, запишите свой выбор или ничью для каждого отрывка. Затем сверьте детали с оригиналом.</p>
+<nav id="scenes" aria-label="Отрывки"></nav>
 <p id="hint"></p><header id="steps"></header><article id="book" aria-live="polite"></article>
 <script>
 const drafts=/*BUNDLES*/[];
-const hints=['Как звучит пробуждение героя? Обратите внимание на ритм и повторы.', 'Где заканчиваются правила наследования и начинается ирония героя?', 'Как собеседники обращаются друг к другу? Слышна ли разница между их голосами?'];
+const hints=['Где повествование переходит в прямую речь? Удалось ли сохранить насмешку?', 'Слышно ли, как один собеседник подхватывает слова другого? Уместны ли обращения?', 'Как меняется ритм сцены? Какие детали создают напряжение?'];
 function view(pair,scene,step){
   const texts=drafts[pair], names=Object.keys(texts).slice(1);
   const choices=names.map(name=>'Вариант '+name.slice(-1));
@@ -47,7 +47,6 @@ function controls(id,labels,selected,choose){
 }
 function show(pair,scene,step){
   const {choices,pages}=view(pair,scene,step);
-  controls('pairs',['Пара 1','Пара 2'],pair,i=>show(i,0,0));
   controls('scenes',['Отрывок 1','Отрывок 2','Отрывок 3'],scene,i=>show(pair,i,0));
   document.getElementById('hint').textContent=hints[scene];
   controls('steps',choices,step,i=>show(pair,scene,i));
