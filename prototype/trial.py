@@ -15,6 +15,11 @@ import time
 SOURCE = Path('tmp/witch-cn-chapters-0001-0003.txt')
 SPANS = [(2, 69, 78), (3, 89, 97), (3, 108, 115)]
 SELECTOR = 'opencode-go/deepseek-v4.1-flash'
+EFFORTS = {
+    'opencode-go/deepseek-v4.1-flash':'high',
+    'opencode-go/hy4-flash':'high',
+    'opencode-go/muse-ember-1.1-free':'max',
+}
 OMP = shutil.which('omp')
 SETTINGS = {
     'retry': {'enabled': False, 'modelFallback': False, 'usageAwareFallback': False},
@@ -78,11 +83,12 @@ def parse(text, passage):
 
 def worker(name, role, selector, instructions, prompt, schema=None):
     assert prompt.strip()
-    row = dict(role=role, selector=selector, effort='high')
+    effort = EFFORTS[selector]
+    row = dict(role=role, selector=selector, effort=effort)
     with tempfile.TemporaryDirectory() as cwd:
         system = Path(cwd, 'system.txt')
         save(system, instructions)
-        args = [OMP, '-p', '--mode', 'json', '--model', selector, '--thinking', 'high',
+        args = [OMP, '-p', '--mode', 'json', '--model', selector, '--thinking', effort,
                 '--no-tools', '--no-session', '--no-rules', '--no-context-files', '--no-skills',
                 '--no-title', '--no-prewalk', '--offline', '--no-extensions', '--cwd', cwd,
                 '--config', str(overlay), '--system-prompt', str(system),
