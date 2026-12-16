@@ -1001,14 +1001,17 @@ def translate_chapter(
                                 editor_input_budget=editor_input_budget,
                             ),
                         )
-                    except WorkerTruncationError:
+                    except WorkerTruncationError as trunc_exc:
                         try:
                             left, right = split_edit_section_in_half(
                                 edit_section.part, draft_alignment=draft_alignment
                             )
                         except ValueError as exc:
-                            _halt_chapter(log_context, paths, stage=stage, exc=exc)
-                            raise RunnerHaltError(str(exc), stage=stage) from exc
+                            raise WorkerTruncationError(
+                                str(exc),
+                                log_path=trunc_exc.log_path,
+                                stage=trunc_exc.stage,
+                            ) from exc
                         log_context.log(
                             stage="proofread",
                             outcome="halved",
