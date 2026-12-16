@@ -3,6 +3,10 @@ import json
 import sys
 from collections.abc import Sequence
 
+from retranslator.constants import (
+    DEFAULT_INPUT_BUDGET_TOKENS,
+    DEFAULT_OUTPUT_BUDGET_TOKENS,
+)
 from retranslator.export import export_book, get_status
 from retranslator.prepare import prepare_book
 from retranslator.runner import run_translation
@@ -60,15 +64,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     prepare.add_argument(
         "--input",
-        default="16k",
+        default=None,
         metavar="TOKENS",
-        help="Input token budget (default: 16k).",
+        help=f"Input token budget (default: {DEFAULT_INPUT_BUDGET_TOKENS}).",
     )
     prepare.add_argument(
         "--output",
-        default="16k",
+        default=None,
         metavar="TOKENS",
-        help="Output token budget (default: 16k).",
+        help=f"Output token budget (default: {DEFAULT_OUTPUT_BUDGET_TOKENS}).",
     )
 
     prepare.add_argument("--no-review", action="store_true")
@@ -128,8 +132,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 editor_model=args.editor_model,
                 cheap_model=args.cheap_model,
                 no_review=args.no_review,
-                input_budget=parse_token_budget(args.input),
-                output_budget=parse_token_budget(args.output),
+                input_budget=(
+                    parse_token_budget(args.input)
+                    if args.input is not None
+                    else DEFAULT_INPUT_BUDGET_TOKENS
+                ),
+                output_budget=(
+                    parse_token_budget(args.output)
+                    if args.output is not None
+                    else DEFAULT_OUTPUT_BUDGET_TOKENS
+                ),
+
             )
             print(summary.format_summary())
             return 0

@@ -1,7 +1,7 @@
 import hashlib
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -331,18 +331,20 @@ def record_calibration_sample(
         raise ValueError(f"Unknown calibration role: {role!r}")
     if source_units <= 0 or reported_output_tokens <= 0:
         return False
-    conn.execute(
-        "INSERT INTO section_calibration "
-        "(model_id, role, source_units, reported_output_tokens, created_at) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (
-            model_id,
-            role,
-            float(source_units),
-            int(reported_output_tokens),
-            datetime.now(UTC).isoformat(),
-        ),
-    )
+    tx = nullcontext(conn) if conn.in_transaction else write_transaction(conn)
+    with tx:
+        conn.execute(
+            "INSERT INTO section_calibration "
+            "(model_id, role, source_units, reported_output_tokens, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                model_id,
+                role,
+                float(source_units),
+                int(reported_output_tokens),
+                datetime.now(UTC).isoformat(),
+            ),
+        )
     return True
 
 
@@ -386,7 +388,10 @@ def update_book_budgets(
         values.append(value)
     if not assignments:
         return
-    conn.execute(
-        f"UPDATE book_meta SET {', '.join(assignments)} WHERE id = 1",
-        tuple(values),
-    )
+    tx = nullcontext(conn) if conn.in_transaction else write_transaction(conn)
+    with tx:
+        conn.execute(
+            f"UPDATE book_meta SET {', '.join(assignments)} WHERE id = 1",
+            tuple(values),
+        )
+

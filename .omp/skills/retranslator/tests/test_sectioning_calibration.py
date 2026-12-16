@@ -81,6 +81,21 @@ def test_plan_sections_snaps_split_to_nearby_scene_break():
     assert [p for section in sections for p in section] == paragraphs
 
 
+def test_plan_sections_snaps_when_scene_break_after_boundary_is_within_window():
+    # Ideal boundary lands at index 5 (400.75 of 800.75 units); scene break at index 2
+    # has after-boundary 3, which is within ±2 paragraphs of boundary 5.
+    texts = ["a" * 400] * 2 + ["***"] + ["a" * 400] * 6
+    paragraphs = [
+        SourceParagraph(seq, text, text == "***") for seq, text in enumerate(texts, 1)
+    ]
+
+    sections = plan_sections(paragraphs, 600)
+
+    assert [len(section) for section in sections] == [3, 6]
+    assert sections[0][-1].is_scene_break is True
+    assert [p for section in sections for p in section] == paragraphs
+
+
 def test_plan_sections_handles_empty_and_single_paragraph_inputs():
     assert plan_sections([], 600) == []
     only = [SourceParagraph(1, "short", False)]

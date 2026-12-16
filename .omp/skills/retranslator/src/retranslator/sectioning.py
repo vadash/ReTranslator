@@ -95,15 +95,21 @@ def _char_weight(
     return latin
 
 
-def estimate_source_units(text: str) -> float:
+def _weighted_char_sum(
+    text: str, *, cjk: float, cyrillic: float, latin: float,
+) -> float:
     return math.fsum(
-        _char_weight(
-            char,
-            cjk=CJK_SOURCE_UNIT_WEIGHT,
-            cyrillic=CYRILLIC_SOURCE_UNIT_WEIGHT,
-            latin=LATIN_SOURCE_UNIT_WEIGHT,
-        )
+        _char_weight(char, cjk=cjk, cyrillic=cyrillic, latin=latin)
         for char in text
+    )
+
+
+def estimate_source_units(text: str) -> float:
+    return _weighted_char_sum(
+        text,
+        cjk=CJK_SOURCE_UNIT_WEIGHT,
+        cyrillic=CYRILLIC_SOURCE_UNIT_WEIGHT,
+        latin=LATIN_SOURCE_UNIT_WEIGHT,
     )
 
 
@@ -116,14 +122,11 @@ def estimate_tokens(
 ) -> int:
     if framing_overhead < 0:
         raise ValueError("framing_overhead must not be negative")
-    body = math.fsum(
-        _char_weight(
-            char,
-            cjk=CJK_TOKEN_WEIGHT,
-            cyrillic=CYRILLIC_TOKEN_WEIGHT,
-            latin=LATIN_TOKEN_WEIGHT,
-        )
-        for char in text
+    body = _weighted_char_sum(
+        text,
+        cjk=CJK_TOKEN_WEIGHT,
+        cyrillic=CYRILLIC_TOKEN_WEIGHT,
+        latin=LATIN_TOKEN_WEIGHT,
     )
     return math.ceil(framing_overhead + body)
 
@@ -141,8 +144,9 @@ def _snap_boundary(
     best_key: tuple[int, int] | None = None
     best = ideal
     for index, paragraph in enumerate(paragraphs):
-        if not paragraph.is_scene_break or abs(index - ideal) > snap_paragraphs:
+        if not paragraph.is_scene_break:
             continue
+
         for boundary in (index, index + 1):
             if not lower <= boundary <= upper:
                 continue
