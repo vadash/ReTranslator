@@ -1,15 +1,22 @@
 import json
 import sqlite3
-import subprocess
 from contextlib import closing
 from xml.etree import ElementTree
 
 import pytest
+from _proofread_harness import (
+    FakeWorker,
+    empty_memory,
+    execute,
+    install_worker,
+    query_rows,
+    read_row,
+    write_book,
+)
 
 from retranslator import export, store
 from retranslator.__main__ import main
 from retranslator.constants import MAX_STRUCTURAL_ATTEMPTS
-from retranslator.omp_client import OmpClient
 from retranslator.prepare import prepare_book
 
 DRAFT_MODEL = "provider/draft-model:high"
@@ -17,53 +24,6 @@ OLD_EDITOR_MODEL = "provider/old-editor:high"
 OLD_CHEAP_MODEL = "provider/old-cheap:low"
 NEW_EDITOR_MODEL = "provider/new-editor:max"
 NEW_CHEAP_MODEL = "provider/new-cheap:low"
-LENGTH = object()
-
-
-def stream(
-    text,
-    *,
-    data=None,
-    wrong_identity=False,
-    provider="opencode-go",
-    model="deepseek-v4.1-flash",
-    stop_reason=None,
-    output_tokens=12,
-):
-    message = {
-        "role": "assistant",
-        "provider": "wrong" if wrong_identity else provider,
-        "model": model,
-        "stopReason": stop_reason or ("toolUse" if data is not None else "stop"),
-        "content": [{"type": "text", "text": text}],
-    }
-    if output_tokens is not None:
-        message["usage"] = {"output": output_tokens}
-    events = [{"type": "message_end", "message": message}]
-    if data is not None:
-        events.append(
-            {
-                "type": "tool_execution_end",
-                "toolName": "yield",
-                "isError": False,
-                "result": {"details": {"status": "success", "data": data}},
-            }
-        )
-    events.append({"type": "agent_end", "isTerminal": True})
-    return "\n".join(json.dumps(event, ensure_ascii=False) for event in events).encode()
-
-
-def empty_memory(**overrides):
-    data = {
-        "terms": [],
-        "aliases": [],
-        "character_facts": [],
-        "dialogue_records": [],
-        "chapter_entities": [],
-        "summary_l0": "",
-    }
-    data.update(overrides)
-    return data
 
 
 def alignment_json(count):
@@ -75,37 +35,6 @@ def alignment_json(count):
             "missing_source_quotes": [],
         }
     )
-
-
-def write_book(tmp_path, chapters, *, name="novel.txt"):
-    if isinstance(chapters, tuple) and chapters and isinstance(chapters[0], str):
-        chapters = (chapters,)
-    book = tmp_path / name
-    book.write_text(
-        "\n\n".join(
-            f"Chapter {number}\n\n" + "\n\n".join(paragraphs)
-            for number, paragraphs in enumerate(chapters, 1)
-        ),
-        encoding="utf-8",
-    )
-    return book
-
-
-def read_row(paths, table, where="", params=()):
-    with closing(store.open_readonly(paths.db_path)) as conn:
-        conn.row_factory = sqlite3.Row
-        return conn.execute(f"SELECT * FROM {table} {where}", params).fetchone()
-
-
-def query_rows(paths, sql, params=()):
-    with closing(store.open_readonly(paths.db_path)) as conn:
-        conn.row_factory = sqlite3.Row
-        return conn.execute(sql, params).fetchall()
-
-
-def execute(paths, sql, params=()):
-    with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
-        conn.execute(sql, params)
 
 
 def snapshot_memory(paths):
@@ -128,171 +57,57 @@ def snapshot_memory(paths):
     return snapshot
 
 
-def install_worker(monkeypatch, worker):
-    import retranslator.runner as runner_module
-
-    real_client = OmpClient
-
-    def factory(*args, **kwargs):
-        kwargs.setdefault("subprocess_runner", worker)
-        return real_client(*args, **kwargs)
-
-    monkeypatch.setattr(runner_module, "OmpClient", factory)
-
-
 def prompt_chapter_number(root):
     if root.tag == "memory_request":
         return int(root.findtext("./chapter_number") or "0")
     return int(root.findtext("./book/chapter_number") or "0")
 
 
-class StandaloneReviewWorker:
+class StandaloneReviewWorker(FakeWorker):
     def __init__(
         self,
-        paths,
         *,
         memory_responder=None,
-        memory_data=None,
         proofread_responder=None,
-        proofread_actions=None,
         fail_wrong_identity_kinds=(),
         invalid_alignments=0,
         on_proofread=None,
-        output_tokens=12,
     ):
-        self.paths = paths
+        super().__init__(wrong_identity_kinds=fail_wrong_identity_kinds)
         self.memory_responder = memory_responder
-        self.memory_data = list(memory_data) if memory_data is not None else None
         self.proofread_responder = proofread_responder
-        self.proofread_actions = list(proofread_actions) if proofread_actions is not None else None
-        self.fail_wrong_identity_kinds = set(fail_wrong_identity_kinds)
         self.invalid_alignments = invalid_alignments
         self.on_proofread = on_proofread
-        self.output_tokens = output_tokens
-        self.models = []
-        self.draft_models = []
-        self.proofread_models = []
-        self.alignment_models = []
-        self.memory_models = []
-        self.draft_roots = []
-        self.proofread_roots = []
-        self.alignment_roots = []
-        self.memory_roots = []
 
-    def __call__(self, argv, **kwargs):
-        root = ElementTree.fromstring(kwargs["input"])
-        model_selector = argv[argv.index("--model") + 1]
-        self.models.append(model_selector)
-        provider, _, model_part = model_selector.partition("/")
-        model_name = model_part.split(":", 1)[0]
-        if "--output-schema" in argv:
-            if root.tag == "memory_request":
-                kind = "memory"
-                self.memory_models.append(model_selector)
-                self.memory_roots.append(root)
-            else:
-                kind = "alignment"
-                self.alignment_models.append(model_selector)
-                self.alignment_roots.append(root)
-        elif root.tag == "proofreading_request":
-            kind = "proofread"
-            self.proofread_models.append(model_selector)
-            self.proofread_roots.append(root)
-            if self.on_proofread is not None:
-                self.on_proofread(root)
-        else:
-            kind = "draft"
-            self.draft_models.append(model_selector)
-            self.draft_roots.append(root)
-        output = self._output_for(kind, root, provider, model_name)
-        return subprocess.CompletedProcess(argv, 0, output, b"")
+    def _after_proofread(self, root):
+        if self.on_proofread is not None:
+            self.on_proofread(root)
 
-    def _output_for(self, kind, root, provider, model_name):
-        wrong = kind in self.fail_wrong_identity_kinds
-        if kind == "alignment":
+    def _alignment_data(self, root):
+        missing = []
+        if self.invalid_alignments > 0:
+            self.invalid_alignments -= 1
             source = root.findall("./source_paragraphs/paragraph")
-            target = root.findall("./target_paragraphs/paragraph")
-            rows = [
-                {"source_seq": index, "target_seqs": [min(index, len(target))]}
-                for index in range(1, len(source) + 1)
-            ]
-            missing = []
-            if self.invalid_alignments > 0:
-                self.invalid_alignments -= 1
-                missing = [source[-1].text]
-            return stream(
-                "",
-                data={"alignments": rows, "missing_source_quotes": missing},
-                wrong_identity=wrong,
-                provider=provider,
-                model=model_name,
-                output_tokens=self.output_tokens,
-            )
-        if kind == "memory":
-            if self.memory_responder is not None:
-                data = self.memory_responder(root)
-            elif self.memory_data:
-                data = self.memory_data.pop(0)
-            else:
-                data = empty_memory()
-            return stream(
-                "",
-                data=data,
-                wrong_identity=wrong,
-                provider=provider,
-                model=model_name,
-                output_tokens=self.output_tokens,
-            )
-        if kind == "proofread":
-            action = None
-            if self.proofread_responder is not None:
-                action = self.proofread_responder(root)
-            elif self.proofread_actions is not None and self.proofread_actions:
-                action = self.proofread_actions.pop(0)
-            if action is LENGTH:
-                return stream(
-                    "",
-                    wrong_identity=wrong,
-                    provider=provider,
-                    model=model_name,
-                    stop_reason="length",
-                    output_tokens=self.output_tokens,
-                )
-            if action is None:
-                text = self._default_proofread_text(root)
-            elif isinstance(action, (list, tuple)):
-                text = "\n\n".join(action)
-            else:
-                text = str(action)
-            return stream(
-                text,
-                wrong_identity=wrong,
-                provider=provider,
-                model=model_name,
-                output_tokens=self.output_tokens,
-            )
+            missing = [source[-1].text]
+        return super()._alignment_data(root, missing)
+
+    def _memory_data(self, root):
+        if self.memory_responder is not None:
+            return self.memory_responder(root)
+        return empty_memory()
+
+    def _proofread_action(self, root):
+        if self.proofread_responder is not None:
+            return self.proofread_responder(root)
+        return None
+
+    def _draft_text(self, root):
         source = root.findall("./source/paragraph")
         chapter = root.findtext("./book/chapter_number") or "1"
         text = "\n\n".join("Черновик " + (item.text or "") for item in source)
         if root.find("./source/chapter_heading") is not None:
             text = f"<chapter_heading>Глава {chapter}</chapter_heading>\n\n" + text
-        return stream(
-            text,
-            wrong_identity=wrong,
-            provider=provider,
-            model=model_name,
-            output_tokens=self.output_tokens,
-        )
-
-    @staticmethod
-    def _default_proofread_text(root):
-        paragraphs = [
-            node.text or "" for node in root.findall("./draft_chapter/target_draft/paragraph")
-        ]
-        heading = root.find("./draft_chapter/draft_heading")
-        if heading is not None and (heading.text or "").strip():
-            paragraphs.insert(0, heading.text)
-        return "\n\n".join(paragraphs)
+        return text
 
 
 def initial_library_memory(chapter_num):
@@ -389,7 +204,6 @@ def test_cli_standalone_review_revises_no_review_book_and_uses_current_overlays(
     )
     paths = store.WorkspacePaths.for_book(book)
     initial_worker = StandaloneReviewWorker(
-        paths,
         memory_responder=lambda root: initial_library_memory(prompt_chapter_number(root)),
     )
     install_worker(monkeypatch, initial_worker)
@@ -523,7 +337,6 @@ def test_cli_standalone_review_revises_no_review_book_and_uses_current_overlays(
         }
 
     review_worker = StandaloneReviewWorker(
-        paths,
         memory_responder=review_memory,
         proofread_responder=review_proofread,
         on_proofread=on_proofread,
@@ -717,7 +530,7 @@ def test_standalone_review_failure_preserves_published_and_stored_state(
         chapter_entities=["Hero", "Alice"],
         summary_l0="old summary",
     )
-    initial_worker = StandaloneReviewWorker(paths, memory_responder=lambda root: memory)
+    initial_worker = StandaloneReviewWorker(memory_responder=lambda root: memory)
     install_worker(monkeypatch, initial_worker)
     assert (
         main(
@@ -750,7 +563,7 @@ def test_standalone_review_failure_preserves_published_and_stored_state(
         kwargs["invalid_alignments"] = MAX_STRUCTURAL_ATTEMPTS
     else:
         kwargs["fail_wrong_identity_kinds"] = ("memory",)
-    review_worker = StandaloneReviewWorker(paths, **kwargs)
+    review_worker = StandaloneReviewWorker(**kwargs)
     install_worker(monkeypatch, review_worker)
     assert (
         main(
@@ -874,7 +687,7 @@ def test_standalone_review_memory_replacement_overlaps_without_pk_collisions_and
             summary_l0="ch2 summary",
         )
 
-    initial_worker = StandaloneReviewWorker(paths, memory_responder=initial_memory)
+    initial_worker = StandaloneReviewWorker(memory_responder=initial_memory)
     install_worker(monkeypatch, initial_worker)
     assert (
         main(
@@ -1045,7 +858,6 @@ def test_standalone_review_memory_replacement_overlaps_without_pk_collisions_and
         return [(row["alias_id"], row["source_alias"], row["target_alias"]) for row in aliases]
 
     review_worker = StandaloneReviewWorker(
-        paths,
         memory_responder=lambda root: review_memory,
         proofread_responder=review_proofread,
     )
@@ -1074,7 +886,6 @@ def test_standalone_review_memory_replacement_overlaps_without_pk_collisions_and
 
     execute(paths, "UPDATE chapters SET proofread_status = 'pending' WHERE chapter_num = 1")
     second_worker = StandaloneReviewWorker(
-        paths,
         memory_responder=lambda root: review_memory,
         proofread_responder=review_proofread,
     )
@@ -1200,7 +1011,7 @@ def test_standalone_review_without_chapters_selects_only_unreviewed_generated_an
             summary_l0=f"summary {number}",
         )
 
-    initial_worker = StandaloneReviewWorker(paths, memory_responder=pending_memory)
+    initial_worker = StandaloneReviewWorker(memory_responder=pending_memory)
     install_worker(monkeypatch, initial_worker)
     assert (
         main(
@@ -1267,7 +1078,6 @@ def test_standalone_review_without_chapters_selects_only_unreviewed_generated_an
         return f"Глава {number} (ред.)\n\n" + "\n\n".join(drafts)
 
     review_worker = StandaloneReviewWorker(
-        paths,
         memory_responder=review_memory,
         proofread_responder=review_proofread,
     )
@@ -1337,7 +1147,7 @@ def test_standalone_review_without_chapters_selects_only_unreviewed_generated_an
     txt_before_idle = paths.output_txt_path("ru").read_bytes()
     glossary_before_idle = paths.glossary_path.read_bytes()
     meta_before_idle = dict(read_row(paths, "book_meta"))
-    idle_worker = StandaloneReviewWorker(paths)
+    idle_worker = StandaloneReviewWorker()
     install_worker(monkeypatch, idle_worker)
     assert main(["translate", str(book), "--review"]) == 0
     assert idle_worker.models == []

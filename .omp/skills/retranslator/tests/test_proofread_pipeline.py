@@ -1,11 +1,18 @@
 import json
 import sqlite3
-import subprocess
 from contextlib import closing
 from pathlib import Path
-from xml.etree import ElementTree
 
 import pytest
+from _proofread_harness import (
+    LENGTH,
+    FakeWorker,
+    empty_memory,
+    install_worker,
+    query_rows,
+    read_row,
+    write_book,
+)
 
 from retranslator import export, store
 from retranslator.__main__ import main
@@ -17,56 +24,9 @@ MODEL = "opencode-go/deepseek-v4.1-flash:high"
 DRAFT_MODEL = "provider/draft-model:high"
 EDITOR_MODEL = "provider/editor-model:high"
 CHEAP_MODEL = "provider/cheap-model:low"
-LENGTH = object()
 
 
-def stream(
-    text,
-    *,
-    data=None,
-    wrong_identity=False,
-    provider="opencode-go",
-    model="deepseek-v4.1-flash",
-    stop_reason=None,
-    output_tokens=12,
-):
-    message = {
-        "role": "assistant",
-        "provider": "wrong" if wrong_identity else provider,
-        "model": model,
-        "stopReason": stop_reason or ("toolUse" if data is not None else "stop"),
-        "content": [{"type": "text", "text": text}],
-    }
-    if output_tokens is not None:
-        message["usage"] = {"output": output_tokens}
-    events = [{"type": "message_end", "message": message}]
-    if data is not None:
-        events.append(
-            {
-                "type": "tool_execution_end",
-                "toolName": "yield",
-                "isError": False,
-                "result": {"details": {"status": "success", "data": data}},
-            }
-        )
-    events.append({"type": "agent_end", "isTerminal": True})
-    return "\n".join(json.dumps(event, ensure_ascii=False) for event in events).encode()
-
-
-def empty_memory(**overrides):
-    data = {
-        "terms": [],
-        "aliases": [],
-        "character_facts": [],
-        "dialogue_records": [],
-        "chapter_entities": [],
-        "summary_l0": "",
-    }
-    data.update(overrides)
-    return data
-
-
-class PipelineWorker:
+class PipelineWorker(FakeWorker):
     def __init__(
         self,
         paths,
@@ -79,122 +39,41 @@ class PipelineWorker:
         wrong_identity_kinds=(),
         output_tokens=12,
     ):
+        super().__init__(wrong_identity_kinds=wrong_identity_kinds)
         self.paths = paths
         self.draft_texts = iter(draft_texts) if draft_texts is not None else None
         self.draft_responder = draft_responder
         self.proofread_actions = list(proofread_actions) if proofread_actions is not None else None
         self.memory_data = list(memory_data) if memory_data is not None else None
         self.memory_responder = memory_responder
-        self.wrong_identity_kinds = set(wrong_identity_kinds)
         self.output_tokens = output_tokens
-        self.models = []
-        self.draft_models = []
-        self.proofread_models = []
-        self.alignment_models = []
-        self.memory_models = []
-        self.draft_roots = []
-        self.proofread_roots = []
-        self.alignment_roots = []
-        self.memory_roots = []
         self.prompts = []
 
-    def __call__(self, argv, **kwargs):
+    def _before_call(self, argv):
         with sqlite3.connect(self.paths.db_path, timeout=0.05, autocommit=True) as conn:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("UPDATE book_meta SET title = title")
             conn.execute("COMMIT")
-        root = ElementTree.fromstring(kwargs["input"])
-        model_selector = argv[argv.index("--model") + 1]
-        self.models.append(model_selector)
-        provider, _, model_part = model_selector.partition("/")
-        model_name = model_part.split(":", 1)[0]
         self.prompts.append(
             Path(argv[argv.index("--system-prompt") + 1]).read_text(encoding="utf-8")
         )
-        if "--output-schema" in argv:
-            if root.tag == "memory_request":
-                kind = "memory"
-                self.memory_models.append(model_selector)
-                self.memory_roots.append(root)
-            else:
-                kind = "alignment"
-                self.alignment_models.append(model_selector)
-                self.alignment_roots.append(root)
-        elif root.tag == "proofreading_request":
-            kind = "proofread"
-            self.proofread_models.append(model_selector)
-            self.proofread_roots.append(root)
-        else:
-            kind = "draft"
-            self.draft_models.append(model_selector)
-            self.draft_roots.append(root)
-        return subprocess.CompletedProcess(
-            argv,
-            0,
-            self._output_for(kind, root, argv, provider, model_name),
-            b"",
-        )
 
-    def _output_for(self, kind, root, argv, provider, model_name):
-        wrong = kind in self.wrong_identity_kinds
-        if kind == "alignment":
-            source = root.findall("./source_paragraphs/paragraph")
-            target = root.findall("./target_paragraphs/paragraph")
-            rows = [
-                {"source_seq": index, "target_seqs": [min(index, len(target))]}
-                for index in range(1, len(source) + 1)
-            ]
-            return stream(
-                "",
-                data={"alignments": rows, "missing_source_quotes": []},
-                wrong_identity=wrong,
-                provider=provider,
-                model=model_name,
-                output_tokens=self.output_tokens,
-            )
-        if kind == "memory":
-            if self.memory_responder is not None:
-                data = self.memory_responder(root)
-            elif self.memory_data:
-                data = self.memory_data.pop(0)
-            else:
-                data = empty_memory()
-            return stream(
-                "",
-                data=data,
-                wrong_identity=wrong,
-                provider=provider,
-                model=model_name,
-                output_tokens=self.output_tokens,
-            )
-        if kind == "proofread":
-            action = None
-            if self.proofread_actions is not None and self.proofread_actions:
-                action = self.proofread_actions.pop(0)
-            if callable(action):
-                action = action(root)
-            if action is LENGTH:
-                return stream(
-                    "",
-                    wrong_identity=wrong,
-                    provider=provider,
-                    model=model_name,
-                    stop_reason="length",
-                    output_tokens=self.output_tokens,
-                )
-            if action is None:
-                text = self._default_proofread_text(root)
-            elif isinstance(action, (list, tuple)):
-                text = "\n\n".join(action)
-            else:
-                text = str(action)
-            return stream(
-                text,
-                wrong_identity=wrong,
-                provider=provider,
-                model=model_name,
-                output_tokens=self.output_tokens,
-            )
+    def _memory_data(self, root):
+        if self.memory_responder is not None:
+            return self.memory_responder(root)
+        if self.memory_data:
+            return self.memory_data.pop(0)
+        return empty_memory()
+
+    def _proofread_action(self, root):
+        action = None
+        if self.proofread_actions is not None and self.proofread_actions:
+            action = self.proofread_actions.pop(0)
+        if callable(action):
+            action = action(root)
+        return action
+
+    def _draft_text(self, root):
         if self.draft_responder is not None:
             text = self.draft_responder(root)
         elif self.draft_texts is not None:
@@ -204,23 +83,7 @@ class PipelineWorker:
             text = "\n\n".join("Перевод " + (item.text or "") for item in source)
         if root.find("./source/chapter_heading") is not None and "<chapter_heading>" not in text:
             text = "<chapter_heading>Глава</chapter_heading>\n\n" + text
-        return stream(
-            text,
-            wrong_identity=wrong,
-            provider=provider,
-            model=model_name,
-            output_tokens=self.output_tokens,
-        )
-
-    @staticmethod
-    def _default_proofread_text(root):
-        paragraphs = [
-            node.text or "" for node in root.findall("./draft_chapter/target_draft/paragraph")
-        ]
-        heading = root.find("./draft_chapter/draft_heading")
-        if heading is not None and (heading.text or "").strip():
-            paragraphs.insert(0, heading.text)
-        return "\n\n".join(paragraphs)
+        return text
 
 
 def revised_text(root, *, heading=None, transform=lambda text: text):
@@ -232,20 +95,6 @@ def revised_text(root, *, heading=None, transform=lambda text: text):
     if draft_heading is not None and (draft_heading.text or "").strip():
         paragraphs.insert(0, heading if heading is not None else draft_heading.text)
     return "\n\n".join(paragraphs)
-
-
-def write_book(tmp_path, chapters, *, name="novel.txt"):
-    if isinstance(chapters, tuple) and chapters and isinstance(chapters[0], str):
-        chapters = (chapters,)
-    book = tmp_path / name
-    book.write_text(
-        "\n\n".join(
-            f"Chapter {number}\n\n" + "\n\n".join(paragraphs)
-            for number, paragraphs in enumerate(chapters, 1)
-        ),
-        encoding="utf-8",
-    )
-    return book
 
 
 def make_paths(
@@ -268,23 +117,6 @@ def make_paths(
     return store.WorkspacePaths.for_book(book)
 
 
-def read_row(paths, table, where="", params=()):
-    with closing(store.open_readonly(paths.db_path)) as conn:
-        conn.row_factory = sqlite3.Row
-        return conn.execute(f"SELECT * FROM {table} {where}", params).fetchone()
-
-
-def query_rows(paths, sql, params=()):
-    with closing(store.open_readonly(paths.db_path)) as conn:
-        conn.row_factory = sqlite3.Row
-        return conn.execute(sql, params).fetchall()
-
-
-def execute(paths, sql, params=()):
-    with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
-        conn.execute(sql, params)
-
-
 def calibration_rows(paths):
     return query_rows(
         paths,
@@ -298,18 +130,6 @@ def log_records(paths):
     if not log_path.is_file():
         return []
     return [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
-
-
-def install_worker(monkeypatch, worker):
-    import retranslator.runner as runner_module
-
-    real_client = OmpClient
-
-    def factory(*args, **kwargs):
-        kwargs.setdefault("subprocess_runner", worker)
-        return real_client(*args, **kwargs)
-
-    monkeypatch.setattr(runner_module, "OmpClient", factory)
 
 
 def cjk_chapter(offset=0, *, count=6, chars=100):
