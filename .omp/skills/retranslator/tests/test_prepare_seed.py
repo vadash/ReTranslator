@@ -165,6 +165,55 @@ def test_title_and_author_do_not_block_synopsis_and_toc_cleanup():
     assert {item.category for item in result.excluded} >= {"front_matter", "synopsis", "toc"}
 
 
+@pytest.mark.parametrize("preamble,heading,volume", [
+    ("远行\n作者：某某", "第一章 出发", None),
+    ("Title\nAuthor: Someone", "Chapter 1", None),
+    ("Title: The Journey\nAuthor: Someone", "Chapter 1", None),
+    ("Title\nAuthor: Someone", "Chapter 1", "Volume 1"),
+    ("书名：远行\n类型：冒险\n分类：奇幻\n标签：远行\n状态：完结\n字数：10000",
+     "第一章 出发", None),
+    ("Title: The Journey\nGenre: Adventure\nStatus: Complete", "Chapter 1", None),
+    ("Название: Путь\nАвтор: Кто-то\nЖанр: Приключения", "Глава 1", None),
+])
+def test_metadata_preamble_before_first_heading_is_excluded(preamble, heading, volume):
+    from retranslator.prepare import clean_and_split
+
+    source_heading = f"{volume}\n{heading}" if volume else heading
+    result = clean_and_split(f"{preamble}\n{source_heading}\nThe story begins.")
+
+    assert [(chapter.chapter_num, chapter.original_heading, chapter.volume_heading,
+             [p.text for p in chapter.paragraphs]) for chapter in result.chapters] == [
+        (1, heading, volume, ["The story begins."]),
+    ]
+    assert [(item.category, item.line_start, item.line_end)
+            for item in result.excluded] == [("front_matter", 1, len(preamble.splitlines()))]
+
+
+@pytest.mark.parametrize("preamble", [
+    "He woke before dawn.\nThe streets were quiet.",
+    "“Come home,” she said.",
+    "Author: Someone\nHe woke before dawn.",
+    "“Come home,” she said.\nAuthor: Someone",
+    ("The road stretched into the distance, past the empty fields and the old watchtower, "
+     "where he had promised to return before winter covered every trace of his journey.\n"
+     "Author: Someone"),
+    "Title\nAuthor: Someone\n“Come home,” she said.",
+])
+@pytest.mark.parametrize("volume", [None, "Volume 1"])
+def test_unheaded_narrative_before_first_heading_is_preserved(preamble, volume):
+    from retranslator.prepare import clean_and_split
+
+    source_heading = f"{volume}\nChapter 1" if volume else "Chapter 1"
+    result = clean_and_split(f"{preamble}\n{source_heading}\nThe story continues.")
+
+    assert [(chapter.chapter_num, chapter.original_heading,
+             [p.text for p in chapter.paragraphs]) for chapter in result.chapters] == [
+        (1, "", preamble.splitlines()),
+        (2, "Chapter 1", ["The story continues."]),
+    ]
+    assert result.excluded == ()
+
+
 @pytest.mark.parametrize("line", [
     "Глава семьи вошёл в комнату.", "Book 1 was my favorite.",
 ])

@@ -380,6 +380,23 @@ _DOWNLOAD = re.compile(
     r"^(?:本书由.*整理|本書由.*整理|downloaded from\b|скачано с\b)", re.IGNORECASE
 )
 _AMBIGUOUS = re.compile(r"^(?:\[\s*note\s*[:：].*\]|[（(].*[)）])$", re.IGNORECASE)
+_FRONT_MATTER_METADATA = re.compile(
+    r"^(?:作者|书名|書名|类型|類型|分类|分類|标签|標籤|状态|狀態|字数|字數|"
+    r"author|title|genre|status|автор|название|жанр)\s*[:：]\s*\S.*$", re.IGNORECASE
+)
+
+
+def _is_front_matter_preamble(lines: list[str], preamble_lines: list[int]) -> bool:
+    has_metadata = False
+    for offset, index in enumerate(preamble_lines):
+        line = lines[index].strip()
+        if len(line) > 120 or re.search(r'[。！？!?“”「」『』«»"]', line):
+            return False
+        if _FRONT_MATTER_METADATA.fullmatch(line):
+            has_metadata = True
+        elif offset != 0 or len(line) > 80 or re.search(r"[.,;:，；：]|^[—–-]", line):
+            return False
+    return has_metadata
 
 
 def _section_kind(line: str) -> str | None:
@@ -480,7 +497,10 @@ def clean_and_split(text: str, *, auto: bool = False) -> PreparedBook:
             index = end
             continue
         if _VOLUME.match(line):
-            finish_chapter()
+            if front_matter_allowed and _is_front_matter_preamble(lines, preamble_lines):
+                exclude_preamble()
+            else:
+                finish_chapter()
             preamble_lines.clear()
             volume = line
             chapter_volume = volume
@@ -490,7 +510,10 @@ def clean_and_split(text: str, *, auto: bool = False) -> PreparedBook:
             continue
         next_kind = _section_kind(line)
         if next_kind:
-            finish_chapter()
+            if front_matter_allowed and _is_front_matter_preamble(lines, preamble_lines):
+                exclude_preamble()
+            else:
+                finish_chapter()
             preamble_lines.clear()
             heading, chapter_volume, kind = line, volume, next_kind
             index += 1
