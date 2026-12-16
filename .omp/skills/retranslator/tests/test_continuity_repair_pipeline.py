@@ -1,111 +1,23 @@
 import json
-import sqlite3
 from contextlib import closing
-from pathlib import Path
 
 from _proofread_harness import (
+    CHEAP_MODEL,
+    DRAFT_MODEL,
+    EDITOR_MODEL,
     FakeWorker,
+    PipelineWorker,
     empty_memory,
     install_worker,
+    make_paths,
     query_rows,
     read_row,
-    write_book,
+    revised_text,
 )
 
 from retranslator import store
 from retranslator.__main__ import main
 from retranslator.omp_client import OmpClient
-from retranslator.prepare import prepare_book
-
-DRAFT_MODEL = "provider/draft-model:high"
-EDITOR_MODEL = "provider/editor-model:high"
-CHEAP_MODEL = "provider/cheap-model:low"
-
-
-class PipelineWorker(FakeWorker):
-    def __init__(
-        self,
-        paths,
-        *,
-        draft_responder=None,
-        proofread_responder=None,
-        memory_responder=None,
-        focused_review_responder=None,
-        repair_responder=None,
-        alignment_responder=None,
-        output_tokens=12,
-    ):
-        super().__init__()
-        self.paths = paths
-        self.draft_responder = draft_responder
-        self.proofread_responder = proofread_responder
-        self.memory_responder = memory_responder
-        self.focused_review_responder = focused_review_responder
-        self.repair_responder = repair_responder
-        self.alignment_responder = alignment_responder
-        self.output_tokens = output_tokens
-        self.prompts = []
-
-    def _before_call(self, argv):
-        # Fail if the runner holds a DB transaction open across a worker call.
-        with sqlite3.connect(self.paths.db_path, timeout=0.05, autocommit=True) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute("UPDATE book_meta SET title = title")
-            conn.execute("COMMIT")
-        self.prompts.append(
-            Path(argv[argv.index("--system-prompt") + 1]).read_text(encoding="utf-8")
-        )
-
-    def _memory_data(self, root):
-        if self.memory_responder is not None:
-            return self.memory_responder(root)
-        return empty_memory()
-
-    def _focused_review_data(self, root):
-        if self.focused_review_responder is not None:
-            return self.focused_review_responder(root)
-        return {"decisions": []}
-
-    def _repair_data(self, root):
-        if self.repair_responder is not None:
-            return self.repair_responder(root)
-        return {
-            "action": "KEEP",
-            "reason": "Already correct",
-            "replacement_paragraphs": [],
-            "alters_memory": False,
-        }
-
-    def _proofread_action(self, root):
-        if self.proofread_responder is not None:
-            return self.proofread_responder(root)
-        return None
-
-    def _draft_text(self, root):
-        if self.draft_responder is not None:
-            text = self.draft_responder(root)
-        else:
-            source = root.findall("./source/paragraph")
-            text = "\n\n".join("Перевод " + (item.text or "") for item in source)
-        if root.find("./source/chapter_heading") is not None and "<chapter_heading>" not in text:
-            text = "<chapter_heading>Глава</chapter_heading>\n\n" + text
-        return text
-
-    def _alignment_data(self, root, missing_source_quotes=()):
-        if self.alignment_responder is not None:
-            return self.alignment_responder(root)
-        return FakeWorker._alignment_data(root, missing_source_quotes)
-
-
-def revised_text(root, *, transform=lambda text: text):
-    paragraphs = [
-        transform(node.text or "")
-        for node in root.findall("./draft_chapter/target_draft/paragraph")
-    ]
-    heading = root.find("./draft_chapter/draft_heading")
-    if heading is not None and (heading.text or "").strip():
-        paragraphs.insert(0, heading.text)
-    return "\n\n".join(paragraphs)
 
 
 def request_chapter(root):
@@ -119,11 +31,7 @@ def request_chapter(root):
     return int(root.findtext("./book/chapter_number") or "0")
 
 
-def memory_targets(root):
-    return [node.text or "" for node in root.findall("./target_paragraphs/paragraph")]
-
-
-def alignment_targets(root):
+def target_paragraphs_from_root(root):
     return [node.text or "" for node in root.findall("./target_paragraphs/paragraph")]
 
 
@@ -155,32 +63,6 @@ def reject_all(root, *, confirmed=False):
             }
         )
     return {"decisions": decisions}
-
-
-def make_paths(
-    tmp_path,
-    chapters,
-    *,
-    translation_model=DRAFT_MODEL,
-    editor_model=EDITOR_MODEL,
-    cheap_model=CHEAP_MODEL,
-):
-    book = write_book(tmp_path, chapters)
-    prepare_book(
-        book,
-        manual_encoding="utf-8",
-        translation_model=translation_model,
-        editor_model=editor_model,
-        cheap_model=cheap_model,
-    )
-    return store.WorkspacePaths.for_book(book)
-
-
-def log_records(paths):
-    log_path = paths.logs_dir / "runner.log"
-    if not log_path.is_file():
-        return []
-    return [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
 
 
 def valid_alignment_data(root):
@@ -226,7 +108,7 @@ def test_default_proofreading_repair_refreshes_memory_once_and_commits_tx2(tmp_p
 
     def memory_responder(root):
         chapter = request_chapter(root)
-        memory_calls.append((chapter, memory_targets(root)))
+        memory_calls.append((chapter, target_paragraphs_from_root(root)))
         if chapter == 1:
             return empty_memory(
                 terms=[{"source": "Kaelen", "target": "Каэлен", "type": "character"}],
@@ -338,7 +220,7 @@ def test_default_proofreading_repair_refreshes_memory_once_and_commits_tx2(tmp_p
     gate_alignments = [
         root
         for root in worker.alignment_roots
-        if "Финал К… Каэлен поднял голову." in alignment_targets(root)
+        if "Финал К… Каэлен поднял голову." in target_paragraphs_from_root(root)
     ]
     assert len(gate_alignments) == 1
     alignment_dump = json.loads(chapter["final_alignment"])
@@ -417,6 +299,97 @@ def test_no_review_q140_surface_defect_repairs_without_focused_review(tmp_path):
     assert query_rows(paths, "SELECT * FROM glossary_conflicts") == []
 
 
+def test_memory_refresh_falls_back_to_sections_when_repaired_targets_overflow(tmp_path):
+    from retranslator.runner import translate_chapter
+    from retranslator.translation import SourceParagraph
+
+    paths = make_paths(tmp_path, (("Он пришёл домой.", "Он осмотрелся."),))
+    memory_calls = []
+
+    def memory_responder(root):
+        targets = target_paragraphs_from_root(root)
+        memory_calls.append(targets)
+        if any(text.startswith("Черновик ") for text in targets):
+            if any("Он пришли" in text for text in targets):
+                defect = {
+                    "para_seq": 1,
+                    "defect_type": "grammar_agreement",
+                    "excerpt": "Он пришли",
+                    "reason": "Singular pronoun with plural verb",
+                }
+                return empty_memory(
+                    continuity_check={"surface_defects": [defect]},
+                    summary_l0="Initial summary.",
+                )
+            return empty_memory()
+        if any("Он пришёл домой." in text for text in targets):
+            return empty_memory(summary_l0="Refreshed after repair.")
+        return empty_memory()
+
+    def draft_responder(root):
+        source = root.findtext("./source/paragraph") or ""
+        if "пришёл" in source:
+            return "Черновик Он пришли домой."
+        return "Черновик Он осмотрелся."
+
+    repair_requests = []
+
+    def repair_responder(root):
+        repair_requests.append(root)
+        window = root.find("./window")
+        assert (window.attrib["start_seq"], window.attrib["end_seq"]) == ("1", "2")
+        return {
+            "action": "REPLACE",
+            "replacement_paragraphs": [
+                "Исправлено Он пришёл домой.",
+                "Исправлено Он осмотрелся.",
+            ],
+            "reason": "Fixed subject agreement",
+            "alters_memory": True,
+        }
+
+    worker = PipelineWorker(
+        paths,
+        draft_responder=draft_responder,
+        memory_responder=memory_responder,
+        repair_responder=repair_responder,
+    )
+    sections = [
+        [SourceParagraph(1, "Он пришёл домой.", False)],
+        [SourceParagraph(2, "Он осмотрелся.", False)],
+    ]
+    with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
+        result = translate_chapter(
+            paths,
+            chapter_num=1,
+            client=client,
+            translation_model=DRAFT_MODEL,
+            editor_model=EDITOR_MODEL,
+            cheap_model=CHEAP_MODEL,
+            target_lang="ru",
+            no_review=True,
+            sections=sections,
+            memory_input_budget=1,
+        )
+
+    chapter = read_row(paths, "chapters")
+    assert result.published is True
+    assert len(repair_requests) == 1
+    assert json.loads(chapter["final_prose"]) == [
+        "Исправлено Он пришёл домой.",
+        "Исправлено Он осмотрелся.",
+    ]
+    assert chapter["summary_l0"] == "Refreshed after repair."
+    assert [targets for targets in memory_calls if targets and targets[0].startswith("Черновик ")] == [
+        ["Черновик Он пришли домой."],
+        ["Черновик Он осмотрелся."],
+    ]
+    assert [targets for targets in memory_calls if targets and targets[0].startswith("Исправлено ")] == [
+        ["Исправлено Он пришёл домой."],
+        ["Исправлено Он осмотрелся."],
+    ]
+
+
 def test_mixed_repair_windows_cap_and_rejected_gate_persist_advisories_and_fix(tmp_path):
     from retranslator.runner import run_translation
 
@@ -457,7 +430,7 @@ def test_mixed_repair_windows_cap_and_rejected_gate_persist_advisories_and_fix(t
     memory_calls = []
 
     def memory_responder(root):
-        memory_calls.append(memory_targets(root))
+        memory_calls.append(target_paragraphs_from_root(root))
         if len(memory_calls) == 1:
             return empty_memory(
                 continuity_check={"surface_defects": defects},
@@ -511,7 +484,7 @@ def test_mixed_repair_windows_cap_and_rejected_gate_persist_advisories_and_fix(t
         raise AssertionError("Capped window must not call the repair model")
 
     def alignment_responder(root):
-        targets = alignment_targets(root)
+        targets = target_paragraphs_from_root(root)
         if any(text.startswith("BAD ") for text in targets):
             source = [node.text or "" for node in root.findall("./source_paragraphs/paragraph")]
             data = FakeWorker._alignment_data(root)
@@ -813,18 +786,10 @@ def test_stem_lookback_candidates_are_not_promoted_to_glossary(tmp_path):
 
 
 def test_standalone_review_resumes_stored_draft_through_continuity_repair(tmp_path, monkeypatch):
-    book = write_book(
+    paths = make_paths(
         tmp_path,
         (("Kaelen arrived at noon.",), ("Kae... Kaelen looked up.",)),
     )
-    prepare_book(
-        book,
-        manual_encoding="utf-8",
-        translation_model=DRAFT_MODEL,
-        editor_model=EDITOR_MODEL,
-        cheap_model=CHEAP_MODEL,
-    )
-    paths = store.WorkspacePaths.for_book(book)
     with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
         conn.execute(
             "UPDATE chapters SET translation_status = 'translated', proofread_status = 'completed', "
@@ -856,7 +821,7 @@ def test_standalone_review_resumes_stored_draft_through_continuity_repair(tmp_pa
     memory_calls = []
 
     def memory_responder(root):
-        memory_calls.append(memory_targets(root))
+        memory_calls.append(target_paragraphs_from_root(root))
         if len(memory_calls) == 1:
             return empty_memory(summary_l0="Initial review summary.")
         return empty_memory(summary_l0="Refreshed review summary.")
@@ -877,7 +842,7 @@ def test_standalone_review_resumes_stored_draft_through_continuity_repair(tmp_pa
         },
     )
     install_worker(monkeypatch, worker)
-    assert main(["translate", str(book), "--review"]) == 0
+    assert main(["translate", str(paths.book_path), "--review"]) == 0
 
     chapter = read_row(paths, "chapters", "WHERE chapter_num = 2")
     assert worker.draft_roots == []

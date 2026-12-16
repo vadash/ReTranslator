@@ -481,30 +481,98 @@ def _prompt_evidence_keys(
     return tuple(term_keys), dialogue_pairs
 
 
-def _run_post_memory_continuity_and_repair(
+@dataclass(frozen=True, slots=True)
+class _PostMemoryRepairContext:
+    paths: store.WorkspacePaths
+    log_context: _ChapterLogContext
+    client: OmpClient
+    cheap_model: str
+    editor_model: str
+    chapter_num: int
+    target_lang: str
+    source_paragraphs: Sequence[SourceParagraph]
+    existing_terms: Sequence[tuple[str, str, str]]
+    existing_aliases: Sequence[tuple[str, str]]
+    alignment_input_budget: int
+    memory_input_budget: int
+    repair_input_budget: int
+    on_memory_fallback: Callable[[OverflowFallbackResult[MemoryOut]], None]
+
+
+def _memory_section_slices_after_repair(
     *,
-    paths: store.WorkspacePaths,
-    log_context: _ChapterLogContext,
-    client: OmpClient,
-    cheap_model: str,
-    editor_model: str,
-    chapter_num: int,
-    target_lang: str,
-    source_paragraphs: Sequence[SourceParagraph],
+    source_sections: Sequence[Sequence[SourceParagraph]],
+    target_paragraphs: Sequence[str],
+    alignment: AlignmentOut,
+) -> tuple[SectionMemorySlice, ...]:
+    if len(source_sections) < 2 or not target_paragraphs:
+        return ()
+    targets_by_source = {row.source_seq: row.target_seqs for row in alignment.alignments}
+    slices: list[SectionMemorySlice] = []
+    previous_end = 0
+    for section in source_sections:
+        if not section:
+            return ()
+        target_indices = [
+            target_seq
+            for paragraph in section
+            for target_seq in targets_by_source.get(paragraph.seq, ())
+        ]
+        if not target_indices:
+            return ()
+        section_end = max(target_indices)
+        if (
+            section_end <= previous_end
+            or section_end > len(target_paragraphs)
+            or min(target_indices) > previous_end + 1
+        ):
+            return ()
+        slices.append(
+            SectionMemorySlice(
+                tuple(section),
+                tuple(target_paragraphs[previous_end:section_end]),
+            )
+        )
+        previous_end = section_end
+    if previous_end != len(target_paragraphs):
+        return ()
+    return tuple(slices)
+
+
+def _run_post_memory_continuity_and_repair(
+    ctx: _PostMemoryRepairContext,
+    *,
     target_paragraphs: Sequence[str],
     alignment: AlignmentOut,
     memory: MemoryOut,
-    chapter_context: context.ChapterContext | None,
-    existing_terms: Sequence[tuple[str, str, str]],
-    existing_aliases: Sequence[tuple[str, str]],
-    memory_input_budget: int,
-    alignment_input_budget: int,
-    repair_input_budget: int,
-    on_memory_fallback: Callable[[OverflowFallbackResult[MemoryOut]], None],
+    source_sections: Sequence[Sequence[SourceParagraph]],
+    prompt_term_keys: Sequence[str],
+    prompt_dialogue_pairs: Sequence[tuple[str, str]],
+    on_stage_change: Callable[[str], None],
 ) -> _PostMemoryResult:
+    paths = ctx.paths
+    log_context = ctx.log_context
+    client = ctx.client
+    cheap_model = ctx.cheap_model
+    editor_model = ctx.editor_model
+    chapter_num = ctx.chapter_num
+    target_lang = ctx.target_lang
+    source_paragraphs = ctx.source_paragraphs
+    existing_terms = ctx.existing_terms
+    existing_aliases = ctx.existing_aliases
+    memory_input_budget = ctx.memory_input_budget
+    alignment_input_budget = ctx.alignment_input_budget
+    repair_input_budget = ctx.repair_input_budget
+    on_memory_fallback = ctx.on_memory_fallback
     stage = "continuity"
+    on_stage_change(stage)
+
+    def set_stage(next_stage: str) -> None:
+        nonlocal stage
+        stage = next_stage
+        on_stage_change(next_stage)
+
     try:
-        prompt_term_keys, prompt_dialogue_pairs = _prompt_evidence_keys(chapter_context)
         with closing(store.open_readonly(paths.db_path)) as conn:
             evidence = continuity.load_eligible_evidence(
                 conn,
@@ -574,7 +642,7 @@ def _run_post_memory_continuity_and_repair(
         advisory_reviews = list(checks.advisory_reviews)
         advisory_conflicts = list(checks.advisory_conflicts)
         if checks.confirmed_defects:
-            stage = "repair"
+            set_stage("repair")
             log_context.log(
                 stage="repair",
                 outcome="started",
@@ -619,7 +687,7 @@ def _run_post_memory_continuity_and_repair(
                 needs_memory_refresh=repair_outcome.needs_memory_refresh,
             )
             if repair_outcome.needs_memory_refresh:
-                stage = "memory"
+                set_stage("memory")
                 log_context.log(
                     stage="memory",
                     outcome="refresh_started",
@@ -629,8 +697,13 @@ def _run_post_memory_continuity_and_repair(
                     ),
                     accepted_replacements=repair_outcome.accepted_replacements,
                 )
-                # Repairs may change the paragraph count, so stale section slices no
-                # longer partition the target prose. Refresh at chapter scope.
+                # Repairs can change the target paragraph count, so map the live
+                # source sections onto the repaired alignment.
+                section_slices = _memory_section_slices_after_repair(
+                    source_sections=source_sections,
+                    target_paragraphs=current_targets,
+                    alignment=current_alignment,
+                )
                 current_memory = extract_chapter_memory(
                     client=client,
                     model_selector=cheap_model,
@@ -640,7 +713,7 @@ def _run_post_memory_continuity_and_repair(
                     target_paragraphs=current_targets,
                     existing_terms=existing_terms,
                     existing_aliases=existing_aliases,
-                    section_slices=None,
+                    section_slices=section_slices,
                     input_budget=memory_input_budget,
                     on_overflow_fallback=on_memory_fallback,
                 )
@@ -869,6 +942,7 @@ def translate_chapter(
             overrides=overlays.overrides,
             style_text=overlays.style_text,
         )
+        prompt_term_keys, prompt_dialogue_pairs = _prompt_evidence_keys(chapter_context)
         existing_terms, existing_aliases = _load_memory_glossary_hints(
             conn, chapter_num=chapter_num
         )
@@ -877,6 +951,10 @@ def translate_chapter(
     if editor_input_budget <= 0:
         raise ValueError("editor_input_budget must be greater than zero")
     log_context = _ChapterLogContext(paths, chapter_num, active_range)
+
+    def update_stage(next_stage: str) -> None:
+        nonlocal stage
+        stage = next_stage
 
     def log_alignment_fallback(fallback: OverflowFallbackResult[AlignmentOut]) -> None:
         log_context.log(
@@ -1113,7 +1191,7 @@ def translate_chapter(
         alignment_json = alignment.model_dump_json()
         if no_review:
             assert extracted_memory is not None
-            post_repair = _run_post_memory_continuity_and_repair(
+            post_repair_context = _PostMemoryRepairContext(
                 paths=paths,
                 log_context=log_context,
                 client=client,
@@ -1122,16 +1200,22 @@ def translate_chapter(
                 chapter_num=chapter_num,
                 target_lang=target_lang,
                 source_paragraphs=source,
+                existing_terms=existing_terms,
+                existing_aliases=existing_aliases,
+                alignment_input_budget=alignment_input_budget,
+                memory_input_budget=memory_input_budget,
+                repair_input_budget=repair_input_budget,
+                on_memory_fallback=log_memory_fallback,
+            )
+            post_repair = _run_post_memory_continuity_and_repair(
+                post_repair_context,
                 target_paragraphs=assembled,
                 alignment=alignment,
                 memory=extracted_memory,
-                chapter_context=chapter_context,
-                existing_terms=existing_terms,
-                existing_aliases=existing_aliases,
-                memory_input_budget=memory_input_budget,
-                alignment_input_budget=alignment_input_budget,
-                repair_input_budget=repair_input_budget,
-                on_memory_fallback=log_memory_fallback,
+                source_sections=[section.part for section in live_sections],
+                prompt_term_keys=prompt_term_keys,
+                prompt_dialogue_pairs=prompt_dialogue_pairs,
+                on_stage_change=update_stage,
             )
             final_paragraphs = list(post_repair.target_paragraphs)
             final_prose_json = json.dumps(final_paragraphs, ensure_ascii=False)
@@ -1449,7 +1533,7 @@ def translate_chapter(
         ) from exc
     assert revised_alignment is not None
     assert extracted_memory is not None
-    post_repair = _run_post_memory_continuity_and_repair(
+    post_repair_context = _PostMemoryRepairContext(
         paths=paths,
         log_context=log_context,
         client=client,
@@ -1458,16 +1542,22 @@ def translate_chapter(
         chapter_num=chapter_num,
         target_lang=target_lang,
         source_paragraphs=source,
+        existing_terms=existing_terms,
+        existing_aliases=existing_aliases,
+        alignment_input_budget=alignment_input_budget,
+        memory_input_budget=memory_input_budget,
+        repair_input_budget=repair_input_budget,
+        on_memory_fallback=log_memory_fallback,
+    )
+    post_repair = _run_post_memory_continuity_and_repair(
+        post_repair_context,
         target_paragraphs=assembled_revised,
         alignment=revised_alignment,
         memory=extracted_memory,
-        chapter_context=chapter_context,
-        existing_terms=existing_terms,
-        existing_aliases=existing_aliases,
-        memory_input_budget=memory_input_budget,
-        alignment_input_budget=alignment_input_budget,
-        repair_input_budget=repair_input_budget,
-        on_memory_fallback=log_memory_fallback,
+        source_sections=[edit_section.part for edit_section in edit_sections],
+        prompt_term_keys=prompt_term_keys,
+        prompt_dialogue_pairs=prompt_dialogue_pairs,
+        on_stage_change=update_stage,
     )
     final_paragraphs = list(post_repair.target_paragraphs)
     revised_prose_json = json.dumps(final_paragraphs, ensure_ascii=False)

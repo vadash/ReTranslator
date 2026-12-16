@@ -6,8 +6,12 @@ from xml.etree import ElementTree
 
 from retranslator import store
 from retranslator.omp_client import OmpClient
+from retranslator.prepare import prepare_book
 
 LENGTH = object()
+DRAFT_MODEL = "provider/draft-model:high"
+EDITOR_MODEL = "provider/editor-model:high"
+CHEAP_MODEL = "provider/cheap-model:low"
 
 
 def structured_stream(data):
@@ -126,6 +130,44 @@ def install_worker(monkeypatch, worker):
         return real_client(*args, **kwargs)
 
     monkeypatch.setattr(runner_module, "OmpClient", factory)
+
+
+def revised_text(root, *, heading=None, transform=lambda text: text):
+    paragraphs = [
+        transform(node.text or "")
+        for node in root.findall("./draft_chapter/target_draft/paragraph")
+    ]
+    draft_heading = root.find("./draft_chapter/draft_heading")
+    if draft_heading is not None and (draft_heading.text or "").strip():
+        paragraphs.insert(0, heading if heading is not None else draft_heading.text)
+    return "\n\n".join(paragraphs)
+
+
+def make_paths(
+    tmp_path,
+    chapters=(("abcdefghij",),),
+    *,
+    name="novel.txt",
+    translation_model=DRAFT_MODEL,
+    editor_model=EDITOR_MODEL,
+    cheap_model=CHEAP_MODEL,
+):
+    book = write_book(tmp_path, chapters, name=name)
+    prepare_book(
+        book,
+        manual_encoding="utf-8",
+        translation_model=translation_model,
+        editor_model=editor_model,
+        cheap_model=cheap_model,
+    )
+    return store.WorkspacePaths.for_book(book)
+
+
+def log_records(paths):
+    log_path = paths.logs_dir / "runner.log"
+    if not log_path.is_file():
+        return []
+    return [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
 
 
 class FakeWorker:
@@ -312,3 +354,92 @@ class FakeWorker:
             model=model_name,
             output_tokens=self.output_tokens,
         )
+
+
+class PipelineWorker(FakeWorker):
+    def __init__(
+        self,
+        paths,
+        *,
+        draft_texts=None,
+        draft_responder=None,
+        proofread_actions=None,
+        proofread_responder=None,
+        memory_data=None,
+        memory_responder=None,
+        focused_review_responder=None,
+        repair_responder=None,
+        alignment_responder=None,
+        wrong_identity_kinds=(),
+        output_tokens=12,
+    ):
+        super().__init__(wrong_identity_kinds=wrong_identity_kinds)
+        self.paths = paths
+        self.draft_texts = iter(draft_texts) if draft_texts is not None else None
+        self.draft_responder = draft_responder
+        self.proofread_actions = (
+            list(proofread_actions) if proofread_actions is not None else None
+        )
+        self.proofread_responder = proofread_responder
+        self.memory_data = list(memory_data) if memory_data is not None else None
+        self.memory_responder = memory_responder
+        self.focused_review_responder = focused_review_responder
+        self.repair_responder = repair_responder
+        self.alignment_responder = alignment_responder
+        self.output_tokens = output_tokens
+
+    def _before_call(self, _argv):
+        # Fail if the runner holds a DB transaction open across a worker call.
+        with sqlite3.connect(self.paths.db_path, timeout=0.05, autocommit=True) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("UPDATE book_meta SET title = title")
+            conn.execute("COMMIT")
+
+    def _memory_data(self, root):
+        if self.memory_responder is not None:
+            return self.memory_responder(root)
+        if self.memory_data:
+            return self.memory_data.pop(0)
+        return empty_memory()
+
+    def _focused_review_data(self, root):
+        if self.focused_review_responder is not None:
+            return self.focused_review_responder(root)
+        return {"decisions": []}
+
+    def _repair_data(self, root):
+        if self.repair_responder is not None:
+            return self.repair_responder(root)
+        return {
+            "action": "KEEP",
+            "reason": "Already correct",
+            "replacement_paragraphs": [],
+            "alters_memory": False,
+        }
+
+    def _proofread_action(self, root):
+        action = None
+        if self.proofread_actions is not None and self.proofread_actions:
+            action = self.proofread_actions.pop(0)
+        elif self.proofread_responder is not None:
+            action = self.proofread_responder(root)
+        if callable(action):
+            action = action(root)
+        return action
+
+    def _draft_text(self, root):
+        if self.draft_responder is not None:
+            text = self.draft_responder(root)
+        elif self.draft_texts is not None:
+            text = next(self.draft_texts)
+        else:
+            source = root.findall("./source/paragraph")
+            text = "\n\n".join("Перевод " + (item.text or "") for item in source)
+        if root.find("./source/chapter_heading") is not None and "<chapter_heading>" not in text:
+            text = "<chapter_heading>Глава</chapter_heading>\n\n" + text
+        return text
+
+    def _alignment_data(self, root, missing_source_quotes=()):
+        if self.alignment_responder is not None:
+            return self.alignment_responder(root)
+        return FakeWorker._alignment_data(root, missing_source_quotes)
