@@ -7,11 +7,13 @@ from xml.etree import ElementTree
 from retranslator import get_package_resource
 from retranslator.constants import CHEAP_MODEL_INPUT_BUDGET_TOKENS
 from retranslator.contracts import (
+    ContinuityCheckOut,
     MemoryAlias,
     MemoryCharacterFact,
     MemoryDialogueRecord,
     MemoryOut,
     MemoryTerm,
+    SurfaceDefect,
 )
 from retranslator.export import normalize_source_key
 from retranslator.omp_client import OmpClient
@@ -82,7 +84,15 @@ def _filled(earlier: str | None, later: str | None) -> str | None:
     return later
 
 
-def merge_section_memories(results: Sequence[MemoryOut]) -> MemoryOut:
+def merge_section_memories(
+    results: Sequence[MemoryOut],
+    *,
+    section_target_paragraph_counts: Sequence[int] | None = None,
+) -> MemoryOut:
+    if section_target_paragraph_counts is not None and len(section_target_paragraph_counts) != len(
+        results
+    ):
+        raise ValueError("Section target paragraph counts must match the result count")
     merged_terms: list[MemoryTerm] = []
     term_indices: dict[str, int] = {}
     merged_aliases: list[MemoryAlias] = []
@@ -93,9 +103,26 @@ def merge_section_memories(results: Sequence[MemoryOut]) -> MemoryOut:
     dialogue_keys: set[tuple[str, str, str, str, str, str]] = set()
     merged_entities: list[str] = []
     entity_keys: set[str] = set()
+    merged_defects: list[SurfaceDefect] = []
+    defect_keys: set[tuple[int, str, str, str]] = set()
     summaries: list[str] = []
 
-    for result in results:
+    target_offset = 0
+    for result_index, result in enumerate(results):
+        for defect in result.continuity_check.surface_defects:
+            adjusted = defect.model_copy(update={"para_seq": defect.para_seq + target_offset})
+            defect_key = (
+                adjusted.para_seq,
+                adjusted.defect_type,
+                " ".join(adjusted.excerpt.split()),
+                " ".join(adjusted.reason.split()),
+            )
+            if defect_key in defect_keys:
+                continue
+            defect_keys.add(defect_key)
+            merged_defects.append(adjusted)
+        if section_target_paragraph_counts is not None:
+            target_offset += section_target_paragraph_counts[result_index]
         for term in result.terms:
             term_key = normalize_source_key(term.source)
             if not term_key:
@@ -167,6 +194,7 @@ def merge_section_memories(results: Sequence[MemoryOut]) -> MemoryOut:
         dialogue_records=merged_dialogue,
         chapter_entities=merged_entities,
         summary_l0=" ".join(summaries),
+        continuity_check=ContinuityCheckOut(surface_defects=merged_defects),
     )
 
 
@@ -262,12 +290,20 @@ def extract_chapter_memory(
                 stage=stage,
             )
 
+        def merge(results: Sequence[MemoryOut]) -> MemoryOut:
+            return merge_section_memories(
+                results,
+                section_target_paragraph_counts=tuple(
+                    len(section.target_paragraphs) for section in slices
+                ),
+            )
+
         fallback = run_with_section_overflow_fallback(
             chapter_payload_text=payload,
             run_chapter=run_chapter,
             sections=slices,
             run_section=run_section,
-            merge=merge_section_memories,
+            merge=merge,
             input_budget=input_budget,
         )
     if fallback.used_fallback and on_overflow_fallback is not None:

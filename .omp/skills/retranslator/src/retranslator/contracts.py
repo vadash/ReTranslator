@@ -16,6 +16,9 @@ EntityType = Literal[
     "other",
 ]
 DialogueRegister = Literal["ty", "vy", "plural", "mixed", "unknown"]
+ProvenanceKind = Literal["missing_evidence", "retrieval_miss", "ignored_prompt_evidence"]
+SurfaceDefectKind = Literal["grammar_agreement", "corrupted_word", "merged_dialogue"]
+RepairAction = Literal["KEEP", "REPLACE", "ESCALATE"]
 
 
 class AlignmentRow(BaseModel):
@@ -84,6 +87,61 @@ class MemoryDialogueRecord(BaseModel):
     russian_excerpt: str = Field(min_length=1, description="Target evidence excerpt")
 
 
+class SurfaceDefect(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    para_seq: int = Field(ge=1, description="1-based target paragraph sequence")
+    defect_type: SurfaceDefectKind = Field(description="Closed surface defect type")
+    excerpt: str = Field(min_length=1, description="Exact target excerpt with the defect")
+    reason: str = Field(min_length=1, description="Short objective defect explanation")
+
+
+class ContinuityCheckOut(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    surface_defects: list[SurfaceDefect] = Field(
+        default_factory=list,
+        description="Unambiguous objective surface defects only",
+    )
+
+
+class FocusedReviewDecision(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    finding_id: str = Field(min_length=1, description="Finding identifier from the request")
+    confirmed: bool = Field(description="Whether the conflict is a confirmed defect")
+    provenance: ProvenanceKind = Field(description="Prior-evidence provenance category")
+    reason: str = Field(min_length=1, description="Short confirmation or rejection reason")
+    expected_target: str | None = Field(
+        default=None,
+        description="Expected target spelling when confirmed",
+    )
+
+
+class FocusedReviewOut(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    decisions: list[FocusedReviewDecision] = Field(
+        default_factory=list,
+        description="One decision per conflicting finding",
+    )
+
+
+class RepairOut(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    action: RepairAction = Field(description="Closed repair action")
+    replacement_paragraphs: list[str] = Field(
+        default_factory=list,
+        description="Replacement target paragraphs for the requested window",
+    )
+    reason: str = Field(min_length=1, description="Short repair rationale")
+    alters_memory: bool = Field(
+        default=False,
+        description="Whether the replacement changes terms, facts, or dialogue",
+    )
+
+
 class MemoryOut(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
@@ -108,6 +166,10 @@ class MemoryOut(BaseModel):
         description="Canonical source forms active in this chapter",
     )
     summary_l0: str = Field(default="", description="Short chapter summary")
+    continuity_check: ContinuityCheckOut = Field(
+        default_factory=ContinuityCheckOut,
+        description="Folded objective surface-defect findings",
+    )
 
 
 class SchemaCache:
