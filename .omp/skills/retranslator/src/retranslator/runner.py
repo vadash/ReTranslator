@@ -156,35 +156,41 @@ class _LiveSection:
     attempts: int = 0
 
 
-def _runner_log_event(
-    paths: store.WorkspacePaths, *, chapter_num: int, active_range: str | None,
-    stage: str, outcome: str, message: str, reason: str | None = None,
-    attempt: int | None = None, **details: object,
-) -> None:
-    record = {
-        "timestamp": datetime.now(UTC).isoformat(),
-        "book_slug": paths.book_path.stem,
-        "active_range": active_range,
-        "chapter_num": chapter_num,
-        "stage": stage,
-        "outcome": outcome,
-        "attempt": attempt,
-        "reason": reason,
-        "message": message,
-        **details,
-    }
-    structured = json.dumps(record, ensure_ascii=False, sort_keys=True)
-    logger.info("%s | %s", message, structured)
-    try:
-        paths.logs_dir.mkdir(parents=True, exist_ok=True)
-        with (paths.logs_dir / "runner.log").open("a", encoding="utf-8") as stream:
-            stream.write(structured + "\n")
-    except OSError as exc:
-        logger.warning("Could not append runner log in %s: %s", paths.logs_dir, exc)
+@dataclass(frozen=True, slots=True)
+class _ChapterLogContext:
+    paths: store.WorkspacePaths
+    chapter_num: int
+    active_range: str | None
+
+    def log(
+        self, *, stage: str, outcome: str, message: str,
+        reason: str | None = None, attempt: int | None = None,
+        **details: object,
+    ) -> None:
+        record = {
+            "timestamp": datetime.now(UTC).isoformat(),
+            "book_slug": self.paths.book_path.stem,
+            "active_range": self.active_range,
+            "chapter_num": self.chapter_num,
+            "stage": stage,
+            "outcome": outcome,
+            "attempt": attempt,
+            "reason": reason,
+            "message": message,
+            **details,
+        }
+        structured = json.dumps(record, ensure_ascii=False, sort_keys=True)
+        logger.info("%s | %s", message, structured)
+        try:
+            self.paths.logs_dir.mkdir(parents=True, exist_ok=True)
+            with (self.paths.logs_dir / "runner.log").open("a", encoding="utf-8") as stream:
+                stream.write(structured + "\n")
+        except OSError as exc:
+            logger.warning("Could not append runner log in %s: %s", self.paths.logs_dir, exc)
 
 
 def _draft_section_with_retries(
-    *, paths: store.WorkspacePaths, chapter_num: int, active_range: str | None,
+    *, log_context: _ChapterLogContext,
     client: OmpClient, translation_model: str, target_lang: str,
     section: _LiveSection, original_heading: str | None, is_first_section: bool,
     preceding_draft_paragraphs: Sequence[str],
@@ -202,12 +208,11 @@ def _draft_section_with_retries(
         except DraftFormatError as exc:
             if section.attempts >= MAX_STRUCTURAL_ATTEMPTS:
                 raise
-            _runner_log_event(
-                paths, chapter_num=chapter_num, active_range=active_range,
+            log_context.log(
                 stage="draft", outcome="retry",
                 reason=str(exc), attempt=section.attempts,
                 message=(
-                    f"chapter {chapter_num}: draft format failure on attempt "
+                    f"chapter {log_context.chapter_num}: draft format failure on attempt "
                     f"{section.attempts}; retrying section"
                 ),
             )
@@ -262,6 +267,7 @@ def translate_chapter(
         )
     if output_budget <= 0:
         raise ValueError("output_budget must be greater than zero")
+    log_context = _ChapterLogContext(paths, chapter_num, active_range)
     decision = None
     if sections is not None:
         parts = [list(part) for part in sections]
@@ -271,8 +277,7 @@ def translate_chapter(
     if not parts or any(not part for part in parts) or [p for part in parts for p in part] != source:
         raise ValueError("Sections must partition the chapter source in order")
     if decision is None:
-        _runner_log_event(
-            paths, chapter_num=chapter_num, active_range=active_range,
+        log_context.log(
             stage="sectioning", outcome="planned",
             reason="explicit_sections",
             message=f"chapter {chapter_num}: using {len(parts)} explicit section(s)",
@@ -290,8 +295,7 @@ def translate_chapter(
             if decision.median_ratio is None
             else f"median ratio {decision.median_ratio:.2f}"
         )
-        _runner_log_event(
-            paths, chapter_num=chapter_num, active_range=active_range,
+        log_context.log(
             stage="sectioning", outcome="planned",
             reason=(
                 "calibration_adjusted" if decision.adjusted
@@ -308,8 +312,7 @@ def translate_chapter(
         )
 
     def log_alignment_fallback(fallback: OverflowFallbackResult[AlignmentOut]) -> None:
-        _runner_log_event(
-            paths, chapter_num=chapter_num, active_range=active_range,
+        log_context.log(
             stage="alignment", outcome="section_level_fallback",
             reason=fallback.fallback_reason or "unknown",
             message=(
@@ -335,8 +338,7 @@ def translate_chapter(
                     stage = "draft"
                     try:
                         drafted = _draft_section_with_retries(
-                            paths=paths, chapter_num=chapter_num,
-                            active_range=active_range, client=client,
+                            log_context=log_context, client=client,
                             translation_model=translation_model, target_lang=target_lang,
                             section=section,
                             original_heading=row[0] if index == 0 else None,
@@ -347,8 +349,7 @@ def translate_chapter(
                         if len(section.part) <= 1:
                             raise
                         left, right = split_section_in_half(section.part)
-                        _runner_log_event(
-                            paths, chapter_num=chapter_num, active_range=active_range,
+                        log_context.log(
                             stage="draft", outcome="halved", reason="length",
                             attempt=section.attempts,
                             message=(
@@ -371,8 +372,7 @@ def translate_chapter(
                 assembled.extend(section.draft)
                 index += 1
             stage = "alignment"
-            _runner_log_event(
-                paths, chapter_num=chapter_num, active_range=active_range,
+            log_context.log(
                 stage="alignment", outcome="started",
                 message=(
                     f"chapter {chapter_num}: aligning {len(assembled)} paragraph(s) "
@@ -405,8 +405,7 @@ def translate_chapter(
                 for index in retry_indices:
                     live_sections[index].draft = None
                     live_sections[index].output_tokens = None
-                _runner_log_event(
-                    paths, chapter_num=chapter_num, active_range=active_range,
+                log_context.log(
                     stage="alignment", outcome="retry",
                     reason=str(exc), attempt=live_sections[min(retry_indices)].attempts,
                     message=(
@@ -419,8 +418,7 @@ def translate_chapter(
                 break
     except (WorkerError, AlignmentInvariantError, DraftFormatError) as exc:
         log_path = exc.log_path if isinstance(exc, WorkerError) else None
-        _runner_log_event(
-            paths, chapter_num=chapter_num, active_range=active_range,
+        log_context.log(
             stage=stage, outcome="halted",
             reason=str(exc),
             message=f"chapter {chapter_num}: halted at stage {stage}: {exc}",
@@ -481,8 +479,7 @@ def translate_chapter(
                      "last_error_log_path = NULL WHERE id = 1")
         content_version = conn.execute(
             "SELECT content_version FROM book_meta WHERE id = 1").fetchone()[0]
-    _runner_log_event(
-        paths, chapter_num=chapter_num, active_range=active_range,
+    log_context.log(
         stage="commit", outcome="committed",
         message=(
             f"chapter {chapter_num}: committed draft ({len(assembled)} paragraph(s), "
@@ -502,8 +499,7 @@ def translate_chapter(
                 "Export skipped for locked or unwritable output %s (stale published_version): %s",
                 paths.output_txt_path(target_lang), exc,
             )
-            _runner_log_event(
-                paths, chapter_num=chapter_num, active_range=active_range,
+            log_context.log(
                 stage="export", outcome="stale_output", reason=str(exc),
                 message=(
                     f"chapter {chapter_num}: export skipped for locked or unwritable output"
@@ -514,8 +510,7 @@ def translate_chapter(
                 conn.execute("UPDATE book_meta SET published_version = ?, overrides_sha256 = ? "
                              "WHERE id = 1", (content_version, overrides_hash))
             published = True
-            _runner_log_event(
-                paths, chapter_num=chapter_num, active_range=active_range,
+            log_context.log(
                 stage="export", outcome="published",
                 message=(
                     f"chapter {chapter_num}: published output "
@@ -572,10 +567,11 @@ def run_translation(
         raise ValueError("Translation requires --translation-model")
     with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
         conn.execute("UPDATE book_meta SET translation_model = ?, cheap_model = ?, target_lang = ?, "
-                     "no_review = ?, input_budget = ?, output_budget = ?, "
-                     "run_state = 'running' WHERE id = 1",
-                     (translation_model, cheap_model, target_lang, int(no_review),
-                      input_budget, output_budget))
+                     "no_review = ?, run_state = 'running' WHERE id = 1",
+                     (translation_model, cheap_model, target_lang, int(no_review)))
+        store.update_book_budgets(
+            conn, input_budget=input_budget, output_budget=output_budget
+        )
     results: list[ChapterRunResult] = []
     owned_client = (OmpClient(logs_dir=paths.logs_dir, omp_exe=shutil.which("omp") or "omp")
                     if client is None else nullcontext(client))

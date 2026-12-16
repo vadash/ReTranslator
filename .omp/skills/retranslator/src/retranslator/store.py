@@ -1,7 +1,7 @@
 import hashlib
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -115,6 +115,15 @@ def write_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
+
+
+@contextmanager
+def _ambient_write_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    if conn.in_transaction:
+        yield conn
+        return
+    with write_transaction(conn):
+        yield conn
 
 
 @contextmanager
@@ -331,8 +340,7 @@ def record_calibration_sample(
         raise ValueError(f"Unknown calibration role: {role!r}")
     if source_units <= 0 or reported_output_tokens <= 0:
         return False
-    tx = nullcontext(conn) if conn.in_transaction else write_transaction(conn)
-    with tx:
+    with _ambient_write_transaction(conn):
         conn.execute(
             "INSERT INTO section_calibration "
             "(model_id, role, source_units, reported_output_tokens, created_at) "
@@ -388,8 +396,7 @@ def update_book_budgets(
         values.append(value)
     if not assignments:
         return
-    tx = nullcontext(conn) if conn.in_transaction else write_transaction(conn)
-    with tx:
+    with _ambient_write_transaction(conn):
         conn.execute(
             f"UPDATE book_meta SET {', '.join(assignments)} WHERE id = 1",
             tuple(values),

@@ -202,6 +202,18 @@ def _snap_boundary(
     return best
 
 
+def _nearest_boundary(
+    weights: Sequence[float], target: float, *, lower: int, upper: int,
+) -> int:
+    prefix = [0.0]
+    for weight in weights[:upper]:
+        prefix.append(prefix[-1] + weight)
+    return min(
+        range(lower, upper + 1),
+        key=lambda boundary: (abs(prefix[boundary] - target), boundary),
+    )
+
+
 def plan_sections(
     paragraphs: Sequence[SourceParagraph],
     target_units: int,
@@ -221,19 +233,13 @@ def plan_sections(
     )
     if section_count == 1:
         return [items]
-    prefix = [0.0]
-    for weight in weights:
-        prefix.append(prefix[-1] + weight)
     boundaries: list[int] = []
     previous = 0
     for section_index in range(1, section_count):
         lower = previous + 1
         upper = count - (section_count - section_index)
         target = total_units * section_index / section_count
-        ideal = min(
-            range(lower, upper + 1),
-            key=lambda boundary: (abs(prefix[boundary] - target), boundary),
-        )
+        ideal = _nearest_boundary(weights, target, lower=lower, upper=upper)
         boundary = _snap_boundary(
             items,
             ideal,
@@ -255,15 +261,7 @@ def split_section_in_half(
         raise ValueError("Cannot split a section with fewer than two paragraphs")
     weights = [estimate_source_units(paragraph.text) for paragraph in items]
     target = math.fsum(weights) / 2
-    prefix = 0.0
-    best_index = 1
-    best_key: tuple[float, int] | None = None
-    for index in range(1, len(items)):
-        prefix += weights[index - 1]
-        key = (abs(prefix - target), index)
-        if best_key is None or key < best_key:
-            best_key = key
-            best_index = index
+    best_index = _nearest_boundary(weights, target, lower=1, upper=len(items) - 1)
     return items[:best_index], items[best_index:]
 
 
