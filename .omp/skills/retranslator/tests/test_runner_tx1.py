@@ -38,12 +38,17 @@ def execute(paths, sql, params=()):
 
 
 def stream(text, *, data=None, wrong_identity=False,
-           provider="opencode-go", model="deepseek-v4.1-flash"):
-    events = [{"type": "message_end", "message": {
+           provider="opencode-go", model="deepseek-v4.1-flash",
+           stop_reason=None, output_tokens=12):
+    message = {
         "role": "assistant", "provider": "wrong" if wrong_identity else provider,
-        "model": model, "stopReason": "toolUse" if data is not None else "stop",
-        "content": [{"type": "text", "text": text}], "usage": {"output": 12},
-    }}]
+        "model": model,
+        "stopReason": stop_reason or ("toolUse" if data is not None else "stop"),
+        "content": [{"type": "text", "text": text}],
+    }
+    if output_tokens is not None:
+        message["usage"] = {"output": output_tokens}
+    events = [{"type": "message_end", "message": message}]
     if data is not None:
         events.append({"type": "tool_execution_end", "toolName": "yield", "isError": False,
                        "result": {"details": {"status": "success", "data": data}}})
@@ -53,17 +58,22 @@ def stream(text, *, data=None, wrong_identity=False,
 
 class RecordedWorker:
     def __init__(self, paths, *, texts=None, invalid_alignments=0, wrong_identity=False,
-                 malformed_drafts=0):
+                 malformed_drafts=0, truncated_drafts=None, alignment_truncations=0,
+                 output_tokens=12):
         self.paths = paths
         self.texts = iter(texts) if texts is not None else None
         self.invalid_alignments = invalid_alignments
         self.wrong_identity = wrong_identity
         self.malformed_drafts = malformed_drafts
+        self.truncated_drafts = dict(truncated_drafts or {})
+        self.alignment_truncations = alignment_truncations
+        self.output_tokens = output_tokens
         self.drafts = Counter()
         self.schema_paths = []
         self.models = []
         self.prompts = []
         self.payloads = []
+        self.alignment_calls = 0
 
     def __call__(self, argv, **kwargs):
         # A second writer must commit while the worker is outside every DB transaction.
@@ -79,7 +89,15 @@ class RecordedWorker:
         model_name = model_part.split(":", 1)[0]
         self.prompts.append(Path(argv[argv.index("--system-prompt") + 1]).read_text(encoding="utf-8"))
         if "--output-schema" in argv:
+            self.alignment_calls += 1
             self.schema_paths.append(argv[argv.index("--output-schema") + 1])
+            if self.alignment_truncations:
+                self.alignment_truncations -= 1
+                output = stream(
+                    "", provider=provider, model=model_name,
+                    stop_reason="length", output_tokens=self.output_tokens,
+                )
+                return subprocess.CompletedProcess(argv, 0, output, b"")
             source = root.findall("./source_paragraphs/paragraph")
             target = root.findall("./target_paragraphs/paragraph")
             rows = [{"source_seq": i, "target_seqs": [min(i, len(target))]}
@@ -89,11 +107,20 @@ class RecordedWorker:
                 self.invalid_alignments -= 1
                 missing_quotes = [source[-1].text]
             output = stream("", data={"alignments": rows, "missing_source_quotes": missing_quotes},
-                            provider=provider, model=model_name)
+                            provider=provider, model=model_name,
+                            output_tokens=self.output_tokens)
         else:
             source = root.findall("./source/paragraph")
             key = tuple(item.text for item in source)
             self.drafts[key] += 1
+            if self.truncated_drafts.get(key, 0) > 0:
+                self.truncated_drafts[key] -= 1
+                output = stream(
+                    "", wrong_identity=self.wrong_identity, provider=provider,
+                    model=model_name, stop_reason="length",
+                    output_tokens=self.output_tokens,
+                )
+                return subprocess.CompletedProcess(argv, 0, output, b"")
             heading = root.find("./source/chapter_heading")
             text = next(self.texts) if self.texts is not None else "\n\n".join(
                 "Перевод " + (item.text or "") for item in source)
@@ -103,7 +130,8 @@ class RecordedWorker:
                 self.malformed_drafts -= 1
                 text = "[C1_P1] marked prose"
             output = stream(text, wrong_identity=self.wrong_identity,
-                            provider=provider, model=model_name)
+                            provider=provider, model=model_name,
+                            output_tokens=self.output_tokens)
         return subprocess.CompletedProcess(argv, 0, output, b"")
 
 
@@ -540,3 +568,389 @@ def test_cli_translate_uses_saved_no_review_when_flag_omitted(tmp_path, monkeypa
     assert main(["translate", str(book), "--translation-model", MODEL]) == 0
     assert read_row(paths, "book_meta")["published_version"] == 1
     assert paths.output_txt_path("ru").exists()
+
+
+def make_custom_book(tmp_path, chapters, *, output_budget=16_000, name="novel.txt"):
+    book = tmp_path / name
+    book.write_text(
+        "\n\n".join(
+            f"Chapter {number}\n\n" + "\n\n".join(paragraphs)
+            for number, paragraphs in enumerate(chapters, 1)
+        ),
+        encoding="utf-8",
+    )
+    prepare_book(book, manual_encoding="utf-8", translation_model=MODEL,
+                 output_budget=output_budget)
+    return store.WorkspacePaths.for_book(book)
+
+
+def cjk_chapter(offset, *, count=12, chars=100):
+    return tuple(chr(0x4E00 + offset + i) * chars for i in range(count))
+
+
+def draft_payloads(worker):
+    return [payload for payload in worker.payloads
+            if payload.tag == "translation_request"]
+
+
+def calibration_rows(paths):
+    with closing(store.open_readonly(paths.db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        return conn.execute(
+            "SELECT model_id, role, source_units, reported_output_tokens "
+            "FROM section_calibration ORDER BY sample_id"
+        ).fetchall()
+
+
+def test_default_sectioning_balances_cjk_chapter_with_heading_and_preceding_cap(tmp_path):
+    from retranslator.runner import run_translation
+
+    paragraphs = cjk_chapter(0)
+    paths = make_custom_book(tmp_path, [paragraphs])
+    worker = RecordedWorker(paths)
+    with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
+        run_translation(paths.book_path, client=client)
+
+    payloads = draft_payloads(worker)
+    assert len(payloads) == 2
+    assert payloads[0].findtext("source/chapter_heading") == "Chapter 1"
+    assert payloads[1].find("source/chapter_heading") is None
+    assert [len(payload.findall("./source/paragraph")) for payload in payloads] == [6, 6]
+    first_draft = ["Перевод " + paragraph for paragraph in paragraphs[:6]]
+    preceding = [node.text for node in payloads[1].findall("./preceding_draft/paragraph")]
+    assert preceding == first_draft[-5:]
+    assert len(preceding) == 5
+
+    chapter = read_row(paths, "chapters")
+    assert chapter["translated_heading"] == "Глава"
+    assert json.loads(chapter["draft_prose"]) == [
+        "Перевод " + paragraph for paragraph in paragraphs
+    ]
+    rows = calibration_rows(paths)
+    assert len(rows) == 2
+    assert all(row["source_units"] == pytest.approx(600.0) for row in rows)
+    assert all(row["reported_output_tokens"] == 12 for row in rows)
+
+
+def test_default_sectioning_keeps_english_chapter_as_one_section(tmp_path):
+    from retranslator.runner import run_translation
+
+    paragraphs = tuple(chr(0x61 + i) * 400 for i in range(5))
+    paths = make_custom_book(tmp_path, [paragraphs])
+    worker = RecordedWorker(paths)
+    with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
+        run_translation(paths.book_path, client=client)
+
+    assert len(draft_payloads(worker)) == 1
+    assert worker.drafts == {paragraphs: 1}
+    assert len(json.loads(read_row(paths, "chapters")["draft_prose"])) == 5
+
+
+def test_calibration_lifecycle_tightens_cap_and_records_committed_draft_sections(tmp_path):
+    from retranslator.runner import run_translation
+
+    chapters = [cjk_chapter(index * 12) for index in range(3)]
+    paths = make_custom_book(tmp_path, chapters)
+    worker = RecordedWorker(paths, output_tokens=24_000)
+    with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
+        run_translation(paths.book_path, client=client)
+
+    groups = []
+    for payload in draft_payloads(worker):
+        if payload.find("source/chapter_heading") is not None:
+            groups.append([payload])
+        else:
+            groups[-1].append(payload)
+    assert [len(group) for group in groups] == [2, 2, 4]
+    assert [len(payload.findall("./source/paragraph")) for payload in groups[2]] == [3, 3, 3, 3]
+
+    rows = calibration_rows(paths)
+    assert len(rows) == 8
+    assert all(row["model_id"] == MODEL and row["role"] == "draft" for row in rows)
+    assert [row["source_units"] for row in rows[:4]] == pytest.approx([600.0] * 4)
+    assert [row["source_units"] for row in rows[4:]] == pytest.approx([300.0] * 4)
+    assert all(row["reported_output_tokens"] == 24_000 for row in rows)
+
+
+def test_calibration_samples_isolated_by_model_and_role(tmp_path):
+    from retranslator.runner import run_translation
+
+    paths = make_custom_book(tmp_path, [cjk_chapter(0)])
+    with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
+        for _ in range(3):
+            store.record_calibration_sample(
+                conn, model_id="other/model", role="draft",
+                source_units=1.0, reported_output_tokens=100,
+            )
+            store.record_calibration_sample(
+                conn, model_id=MODEL, role="edit",
+                source_units=1.0, reported_output_tokens=100,
+            )
+    worker = RecordedWorker(paths, output_tokens=24_000)
+    with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
+        run_translation(paths.book_path, client=client)
+
+    assert len(draft_payloads(worker)) == 2
+    rows = calibration_rows(paths)
+    assert len(rows) == 8
+    new_rows = rows[6:]
+    assert all(row["model_id"] == MODEL and row["role"] == "draft" for row in new_rows)
+    assert [row["source_units"] for row in new_rows] == pytest.approx([600.0, 600.0])
+
+
+@pytest.mark.parametrize("tokens", [None, 0])
+def test_calibration_skips_missing_or_nonpositive_output_tokens(tmp_path, tokens):
+    from retranslator.runner import run_translation
+
+    paths = make_book(tmp_path)
+    worker = RecordedWorker(paths, output_tokens=tokens)
+    with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
+        run_translation(paths.book_path, client=client)
+
+    assert read_row(paths, "chapters")["draft_prose"] is not None
+    assert calibration_rows(paths) == []
+
+
+def test_halted_chapter_records_zero_calibration_samples(tmp_path):
+    from retranslator.runner import RunnerHaltError, run_translation
+
+    paths = make_custom_book(tmp_path, [cjk_chapter(0)])
+    worker = RecordedWorker(paths, wrong_identity=True)
+    with (
+        OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client,
+        pytest.raises(RunnerHaltError),
+    ):
+        run_translation(paths.book_path, client=client)
+
+    assert calibration_rows(paths) == []
+    assert read_row(paths, "chapters")["draft_prose"] is None
+
+
+def test_length_truncation_halves_recursively_without_retrying_original_size(tmp_path):
+    from retranslator.runner import run_translation
+
+    paragraphs = ("abcdefghij", "klmnopqrst", "uvwxyzabcd", "efghijklmn")
+    paths = make_custom_book(tmp_path, [paragraphs])
+    worker = RecordedWorker(
+        paths,
+        truncated_drafts={paragraphs: 1, paragraphs[:2]: 1},
+    )
+    with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
+        result = run_translation(paths.book_path, client=client)
+
+    assert result.chapters_translated == 1
+    assert worker.drafts == {
+        paragraphs: 1,
+        paragraphs[:2]: 1,
+        (paragraphs[0],): 1,
+        (paragraphs[1],): 1,
+        paragraphs[2:]: 1,
+    }
+    payloads = draft_payloads(worker)
+    assert len(payloads) == 5
+    single_first = payloads[2]
+    assert single_first.findtext("source/chapter_heading") == "Chapter 1"
+    assert single_first.findtext("source/paragraph") == paragraphs[0]
+    single_second = payloads[3]
+    assert single_second.find("source/chapter_heading") is None
+    assert [node.text for node in single_second.findall("./preceding_draft/paragraph")] == [
+        "Перевод " + paragraphs[0],
+    ]
+    right_half = payloads[4]
+    assert right_half.find("source/chapter_heading") is None
+    assert [node.text for node in right_half.findall("./preceding_draft/paragraph")] == [
+        "Перевод " + paragraphs[0],
+        "Перевод " + paragraphs[1],
+    ]
+
+    chapter = read_row(paths, "chapters")
+    assert chapter["translated_heading"] == "Глава"
+    assert json.loads(chapter["draft_prose"]) == [
+        "Перевод " + paragraph for paragraph in paragraphs
+    ]
+    rows = calibration_rows(paths)
+    assert [row["source_units"] for row in rows] == pytest.approx([2.5, 2.5, 5.0])
+
+
+def test_single_paragraph_length_truncation_halts_before_commit(tmp_path):
+    from retranslator.runner import RunnerHaltError, run_translation
+
+    paths = make_custom_book(tmp_path, [("only paragraph",)])
+    worker = RecordedWorker(paths, truncated_drafts={("only paragraph",): 1})
+    with (
+        OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client,
+        pytest.raises(RunnerHaltError) as caught,
+    ):
+        run_translation(paths.book_path, client=client)
+
+    assert caught.value.stage == "draft"
+    assert worker.drafts[("only paragraph",)] == 1
+    meta = read_row(paths, "book_meta")
+    assert meta["run_state"] == "halted"
+    assert meta["last_error_stage"] == "draft"
+    assert "length" in meta["last_error_message"]
+    assert Path(meta["last_error_log_path"]).is_file()
+    chapter = read_row(paths, "chapters")
+    assert chapter["draft_prose"] is None
+    assert chapter["final_prose"] is None
+    assert chapter["translation_status"] == "pending"
+    assert meta["content_version"] == 0
+    assert calibration_rows(paths) == []
+
+
+def test_alignment_retry_after_halving_redrafts_only_offending_live_section(tmp_path):
+    from retranslator.runner import run_translation
+
+    paragraphs = ("abcdefghij", "klmnopqrst", "uvwxyzabcd", "efghijklmn")
+    paths = make_custom_book(tmp_path, [paragraphs])
+    worker = RecordedWorker(
+        paths,
+        truncated_drafts={paragraphs: 1},
+        invalid_alignments=1,
+    )
+    with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
+        result = run_translation(paths.book_path, client=client)
+
+    assert result.chapters_translated == 1
+    assert worker.drafts[paragraphs] == 1
+    assert worker.drafts[paragraphs[:2]] == 1
+    assert worker.drafts[paragraphs[2:]] == 2
+    assert worker.alignment_calls == 2
+    retried_payload = draft_payloads(worker)[3]
+    assert retried_payload.find("source/chapter_heading") is None
+    assert [node.text for node in retried_payload.findall("./preceding_draft/paragraph")] == [
+        "Перевод " + paragraphs[0],
+        "Перевод " + paragraphs[1],
+    ]
+    assert json.loads(read_row(paths, "chapters")["draft_prose"]) == [
+        "Перевод " + paragraph for paragraph in paragraphs
+    ]
+
+
+def test_runner_falls_back_to_section_level_alignment_on_input_budget_overflow(tmp_path):
+    from retranslator.alignment import validate_alignment
+    from retranslator.contracts import AlignmentOut
+    from retranslator.runner import translate_chapter
+    from retranslator.translation import SourceParagraph
+
+    paragraphs = cjk_chapter(50)
+    paths = make_custom_book(tmp_path, [paragraphs])
+    worker = RecordedWorker(paths)
+    with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
+        result = translate_chapter(
+            paths, chapter_num=1, client=client,
+            translation_model=MODEL, cheap_model=MODEL, target_lang="ru",
+            no_review=False, alignment_input_budget=1,
+        )
+
+    assert result.paragraph_count == 12
+    assert len(draft_payloads(worker)) == 2
+    assert worker.alignment_calls == 2
+    chapter = read_row(paths, "chapters")
+    prose = json.loads(chapter["draft_prose"])
+    alignment_data = json.loads(chapter["draft_alignment"])
+    assert [row["source_seq"] for row in alignment_data["alignments"]] == list(range(1, 13))
+    assert [row["target_seqs"] for row in alignment_data["alignments"]] == [
+        [index] for index in range(1, 13)
+    ]
+    with closing(store.open_readonly(paths.db_path)) as conn:
+        source_rows = conn.execute(
+            "SELECT seq, text, is_scene_break FROM source_paragraphs "
+            "WHERE chapter_num = 1 ORDER BY seq"
+        ).fetchall()
+    validate_alignment(
+        AlignmentOut.model_validate(alignment_data),
+        [SourceParagraph(seq, text, bool(scene)) for seq, text, scene in source_rows],
+        prose,
+    )
+    records = [
+        json.loads(line)
+        for line in (paths.logs_dir / "runner.log").read_text(encoding="utf-8").splitlines()
+    ]
+    fallbacks = [record for record in records if record["outcome"] == "section_level_fallback"]
+    assert len(fallbacks) == 1
+    assert fallbacks[0]["reason"] == "input_budget"
+    assert fallbacks[0]["section_count"] == 2
+
+
+def test_runner_falls_back_to_section_level_alignment_on_chapter_truncation(tmp_path):
+    from retranslator.runner import run_translation
+
+    paragraphs = cjk_chapter(70)
+    paths = make_custom_book(tmp_path, [paragraphs])
+    worker = RecordedWorker(paths, alignment_truncations=1)
+    with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
+        result = run_translation(paths.book_path, client=client)
+
+    assert result.chapters_translated == 1
+    assert len(draft_payloads(worker)) == 2
+    assert worker.alignment_calls == 3
+    chapter = read_row(paths, "chapters")
+    alignment_data = json.loads(chapter["draft_alignment"])
+    assert [row["source_seq"] for row in alignment_data["alignments"]] == list(range(1, 13))
+    assert [row["target_seqs"] for row in alignment_data["alignments"]] == [
+        [index] for index in range(1, 13)
+    ]
+    log_text = (paths.logs_dir / "runner.log").read_text(encoding="utf-8")
+    assert "section-level alignment" in log_text
+    assert "reason=truncation" in log_text
+
+
+def test_runner_observability_logs_sectioning_halving_and_fallback(tmp_path, caplog):
+    from retranslator.runner import run_translation
+
+    paragraphs = cjk_chapter(90, count=6)
+    paths = make_custom_book(tmp_path, [paragraphs])
+    with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
+        for _ in range(3):
+            store.record_calibration_sample(
+                conn, model_id=MODEL, role="draft",
+                source_units=10.0, reported_output_tokens=400,
+            )
+    worker = RecordedWorker(
+        paths,
+        truncated_drafts={paragraphs[:3]: 1},
+        alignment_truncations=1,
+    )
+    with (
+        caplog.at_level("INFO", logger="retranslator.runner"),
+        OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client,
+    ):
+        result = run_translation(paths.book_path, client=client)
+
+    assert result.chapters_translated == 1
+    log_path = paths.logs_dir / "runner.log"
+    log_text = log_path.read_text(encoding="utf-8")
+    records = [json.loads(line) for line in log_text.splitlines() if line.strip()]
+    assert records
+    for record in records:
+        for key in ("timestamp", "book_slug", "chapter_num", "stage", "outcome", "reason"):
+            assert key in record
+        assert record["book_slug"] == "novel"
+        assert record["chapter_num"] == 1
+    outcomes = [record["outcome"] for record in records]
+    assert "planned" in outcomes
+    assert "halved" in outcomes
+    assert "section_level_fallback" in outcomes
+    planned = next(record for record in records if record["outcome"] == "planned")
+    assert planned["section_count"] == 2
+    assert planned["cap_units"] == 300
+    assert planned["adjusted"] is True
+    halved = next(record for record in records if record["outcome"] == "halved")
+    assert halved["reason"] == "length"
+    assert halved["paragraph_count"] == 3
+    fallback = next(
+        record for record in records if record["outcome"] == "section_level_fallback"
+    )
+    assert fallback["reason"] == "truncation"
+    assert fallback["section_count"] == 3
+
+    for phrase in (
+        "planned 2 section(s)",
+        "calibration cap adjusted 600 -> 300 units",
+        "length truncation on section 1",
+        "halving 3 paragraphs at paragraph boundary 1",
+        "alignment overflow fallback (reason=truncation) to section-level alignment across 3 sections",
+    ):
+        assert phrase in log_text
+        assert phrase in caplog.text

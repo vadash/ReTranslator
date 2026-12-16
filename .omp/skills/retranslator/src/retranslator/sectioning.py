@@ -247,6 +247,26 @@ def plan_sections(
     return [items[cuts[index]:cuts[index + 1]] for index in range(len(cuts) - 1)]
 
 
+def split_section_in_half(
+    paragraphs: Sequence[SourceParagraph],
+) -> tuple[list[SourceParagraph], list[SourceParagraph]]:
+    items = list(paragraphs)
+    if len(items) < 2:
+        raise ValueError("Cannot split a section with fewer than two paragraphs")
+    weights = [estimate_source_units(paragraph.text) for paragraph in items]
+    target = math.fsum(weights) / 2
+    prefix = 0.0
+    best_index = 1
+    best_key: tuple[float, int] | None = None
+    for index in range(1, len(items)):
+        prefix += weights[index - 1]
+        key = (abs(prefix - target), index)
+        if best_key is None or key < best_key:
+            best_key = key
+            best_index = index
+    return items[:best_index], items[best_index:]
+
+
 def compute_section_cap(
     samples: Sequence[CalibrationSample],
     output_budget: int,

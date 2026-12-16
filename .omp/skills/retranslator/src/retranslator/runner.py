@@ -5,24 +5,41 @@ import statistics
 from collections.abc import Callable, Sequence
 from contextlib import closing, nullcontext
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from retranslator import export, store
-from retranslator.alignment import AlignmentInvariantError, align_chapter
+from retranslator.alignment import (
+    AlignmentInvariantError,
+    SectionAlignmentSlice,
+    align_chapter,
+)
 from retranslator.constants import (
+    CALIBRATION_WINDOW_SAMPLES,
     CHAR_RATIO_MIN_CHAPTERS,
     CHAR_RATIO_WARN_HIGH,
     CHAR_RATIO_WARN_LOW,
     CHAR_RATIO_WINDOW_CHAPTERS,
+    CHEAP_MODEL_INPUT_BUDGET_TOKENS,
     DEFAULT_INPUT_BUDGET_TOKENS,
     DEFAULT_OUTPUT_BUDGET_TOKENS,
+    DEFAULT_SECTION_TARGET_UNITS,
     DRAFT_PRECEDING_PARAGRAPHS,
     MAX_STRUCTURAL_ATTEMPTS,
 )
-from retranslator.omp_client import OmpClient, WorkerError
+from retranslator.contracts import AlignmentOut
+from retranslator.omp_client import OmpClient, WorkerError, WorkerTruncationError
 from retranslator.prepare import prepare_book
+from retranslator.sectioning import (
+    OverflowFallbackResult,
+    compute_section_cap,
+    estimate_paragraphs_units,
+    plan_sections,
+    split_section_in_half,
+)
 from retranslator.translation import (
     DraftFormatError,
+    DraftResult,
     SourceParagraph,
     decode_prose_paragraphs,
     draft_section,
@@ -131,67 +148,265 @@ def _load_source_paragraphs(conn, chapter_num: int) -> list[SourceParagraph]:
     ]
 
 
+@dataclass
+class _LiveSection:
+    part: list[SourceParagraph]
+    draft: list[str] | None = None
+    output_tokens: int | None = None
+    attempts: int = 0
+
+
+def _runner_log_event(
+    paths: store.WorkspacePaths, *, chapter_num: int, stage: str, outcome: str,
+    message: str, reason: str | None = None, attempt: int | None = None,
+    **details: object,
+) -> None:
+    record = {
+        "timestamp": datetime.now(UTC).isoformat(),
+        "book_slug": paths.book_path.stem,
+        "chapter_num": chapter_num,
+        "stage": stage,
+        "outcome": outcome,
+        "attempt": attempt,
+        "reason": reason,
+        "message": message,
+        **details,
+    }
+    structured = json.dumps(record, ensure_ascii=False, sort_keys=True)
+    logger.info("%s | %s", message, structured)
+    try:
+        paths.logs_dir.mkdir(parents=True, exist_ok=True)
+        with (paths.logs_dir / "runner.log").open("a", encoding="utf-8") as stream:
+            stream.write(structured + "\n")
+    except OSError as exc:
+        logger.warning("Could not append runner log in %s: %s", paths.logs_dir, exc)
+
+
+def _draft_section_with_retries(
+    *, paths: store.WorkspacePaths, chapter_num: int, client: OmpClient,
+    translation_model: str, target_lang: str, section: _LiveSection,
+    original_heading: str | None, is_first_section: bool,
+    preceding_draft_paragraphs: Sequence[str],
+) -> DraftResult:
+    while True:
+        section.attempts += 1
+        try:
+            return draft_section(
+                client=client, model_selector=translation_model,
+                target_lang=target_lang, source_paragraphs=section.part,
+                original_heading=original_heading,
+                is_first_section=is_first_section,
+                preceding_draft_paragraphs=preceding_draft_paragraphs,
+            )
+        except DraftFormatError as exc:
+            if section.attempts >= MAX_STRUCTURAL_ATTEMPTS:
+                raise
+            _runner_log_event(
+                paths, chapter_num=chapter_num, stage="draft", outcome="retry",
+                reason=str(exc), attempt=section.attempts,
+                message=(
+                    f"chapter {chapter_num}: draft format failure on attempt "
+                    f"{section.attempts}; retrying section"
+                ),
+            )
+
+
+def _offending_section_indices(
+    sections: Sequence[_LiveSection], offending_source_seqs: set[int],
+) -> set[int]:
+    indices: set[int] = set()
+    offset = 0
+    for index, section in enumerate(sections):
+        end = offset + len(section.part)
+        if not offending_source_seqs.isdisjoint(range(offset + 1, end + 1)):
+            indices.add(index)
+        offset = end
+    return indices
+
+
 def translate_chapter(
     paths: store.WorkspacePaths, *, chapter_num: int, client: OmpClient,
     translation_model: str, cheap_model: str, target_lang: str, no_review: bool,
     sections: Sequence[Sequence[SourceParagraph]] | None = None,
+    output_budget: int | None = None,
+    alignment_input_budget: int = CHEAP_MODEL_INPUT_BUDGET_TOKENS,
 ) -> ChapterRunResult:
+    if output_budget is not None and output_budget <= 0:
+        raise ValueError("output_budget must be greater than zero")
     with closing(store.open_readonly(paths.db_path)) as conn, store.read_transaction(conn):
         row = conn.execute("SELECT original_heading FROM chapters WHERE chapter_num = ?",
                            (chapter_num,)).fetchone()
         if row is None:
             raise ValueError(f"Chapter {chapter_num} does not exist")
         source = _load_source_paragraphs(conn, chapter_num)
-    parts = list(sections) if sections is not None else [source]
+        if output_budget is None:
+            budget_row = conn.execute(
+                "SELECT output_budget FROM book_meta WHERE id = 1"
+            ).fetchone()
+            stored_budget = budget_row[0] if budget_row is not None else None
+            output_budget = (
+                stored_budget if stored_budget is not None else DEFAULT_OUTPUT_BUDGET_TOKENS
+            )
+        samples = (
+            store.load_calibration_samples(
+                conn,
+                model_id=translation_model,
+                role="draft",
+                limit=CALIBRATION_WINDOW_SAMPLES,
+            )
+            if sections is None
+            else None
+        )
+    if output_budget <= 0:
+        raise ValueError("output_budget must be greater than zero")
+    decision = None
+    if sections is not None:
+        parts = [list(part) for part in sections]
+    else:
+        decision = compute_section_cap(samples or [], output_budget)
+        parts = plan_sections(source, decision.cap_units)
     if not parts or any(not part for part in parts) or [p for part in parts for p in part] != source:
         raise ValueError("Sections must partition the chapter source in order")
-    drafts: list[list[str]] = [[] for _ in parts]
-    attempts = [0] * len(parts)
+    if decision is None:
+        _runner_log_event(
+            paths, chapter_num=chapter_num, stage="sectioning", outcome="planned",
+            reason="explicit_sections",
+            message=f"chapter {chapter_num}: using {len(parts)} explicit section(s)",
+            section_count=len(parts),
+        )
+    else:
+        cap_detail = (
+            f"calibration cap adjusted {DEFAULT_SECTION_TARGET_UNITS} -> "
+            f"{decision.cap_units} units"
+            if decision.adjusted
+            else f"calibration cap {decision.cap_units} units"
+        )
+        sample_detail = (
+            "cold start"
+            if decision.median_ratio is None
+            else f"median ratio {decision.median_ratio:.2f}"
+        )
+        _runner_log_event(
+            paths, chapter_num=chapter_num, stage="sectioning", outcome="planned",
+            reason=(
+                "calibration_adjusted" if decision.adjusted
+                else ("cold_start" if decision.median_ratio is None else "calibration_unchanged")
+            ),
+            message=(
+                f"chapter {chapter_num}: planned {len(parts)} section(s); {cap_detail} "
+                f"(samples={decision.sample_count}, {sample_detail})"
+            ),
+            section_count=len(parts), cap_units=decision.cap_units,
+            default_cap_units=DEFAULT_SECTION_TARGET_UNITS,
+            sample_count=decision.sample_count, median_ratio=decision.median_ratio,
+            adjusted=decision.adjusted,
+        )
+
+    def log_alignment_fallback(fallback: OverflowFallbackResult[AlignmentOut]) -> None:
+        _runner_log_event(
+            paths, chapter_num=chapter_num, stage="alignment",
+            outcome="section_level_fallback",
+            reason=fallback.fallback_reason or "unknown",
+            message=(
+                f"chapter {chapter_num}: alignment overflow fallback "
+                f"(reason={fallback.fallback_reason}) to section-level alignment "
+                f"across {fallback.section_count} sections"
+            ),
+            section_count=fallback.section_count,
+            estimated_input_tokens=fallback.estimated_input_tokens,
+        )
+
+    live_sections = [_LiveSection(part) for part in parts]
     heading = None
-    retry_sections = set(range(len(parts)))
     stage = "draft"
+    assembled: list[str] = []
     try:
         while True:
-            assembled: list[str] = []
-            for index, part in enumerate(parts):
-                if index in retry_sections:
+            assembled = []
+            index = 0
+            while index < len(live_sections):
+                section = live_sections[index]
+                if section.draft is None:
                     stage = "draft"
-                    while True:
-                        attempts[index] += 1
-                        try:
-                            drafted = draft_section(
-                                client=client, model_selector=translation_model,
-                                target_lang=target_lang, source_paragraphs=part,
-                                original_heading=row[0] if index == 0 else None,
-                                is_first_section=index == 0,
-                                preceding_draft_paragraphs=assembled[-DRAFT_PRECEDING_PARAGRAPHS:],
-                            )
-                        except DraftFormatError:
-                            if attempts[index] >= MAX_STRUCTURAL_ATTEMPTS:
-                                raise
-                        else:
-                            break
-                    drafts[index] = drafted.paragraphs
+                    try:
+                        drafted = _draft_section_with_retries(
+                            paths=paths, chapter_num=chapter_num, client=client,
+                            translation_model=translation_model, target_lang=target_lang,
+                            section=section,
+                            original_heading=row[0] if index == 0 else None,
+                            is_first_section=index == 0,
+                            preceding_draft_paragraphs=assembled[-DRAFT_PRECEDING_PARAGRAPHS:],
+                        )
+                    except WorkerTruncationError:
+                        if len(section.part) <= 1:
+                            raise
+                        left, right = split_section_in_half(section.part)
+                        _runner_log_event(
+                            paths, chapter_num=chapter_num, stage="draft",
+                            outcome="halved", reason="length", attempt=section.attempts,
+                            message=(
+                                f"chapter {chapter_num}: length truncation on section "
+                                f"{index + 1}; halving {len(section.part)} paragraphs at "
+                                f"paragraph boundary {len(left)}"
+                            ),
+                            section_index=index + 1,
+                            paragraph_count=len(section.part),
+                            left_paragraphs=len(left), right_paragraphs=len(right),
+                        )
+                        live_sections[index:index + 1] = [
+                            _LiveSection(left), _LiveSection(right),
+                        ]
+                        continue
+                    section.draft = drafted.paragraphs
+                    section.output_tokens = drafted.output_tokens
                     if index == 0:
                         heading = drafted.translated_heading
-                assembled.extend(drafts[index])
+                assembled.extend(section.draft)
+                index += 1
             stage = "alignment"
             try:
                 alignment = align_chapter(
                     client=client, model_selector=cheap_model,
                     source_paragraphs=source, target_paragraphs=assembled,
+                    section_slices=[
+                        SectionAlignmentSlice(
+                            tuple(section.part), tuple(section.draft or ()),
+                        )
+                        for section in live_sections
+                    ],
+                    input_budget=alignment_input_budget,
+                    on_overflow_fallback=log_alignment_fallback,
                 )
             except AlignmentInvariantError as exc:
                 offending = set(exc.offending_source_seqs)
-                retry_sections = {index for index, part in enumerate(parts)
-                                  if any(p.seq in offending for p in part)}
-                if not retry_sections or any(
-                        attempts[index] >= MAX_STRUCTURAL_ATTEMPTS for index in retry_sections):
+                retry_indices = _offending_section_indices(live_sections, offending)
+                if not retry_indices or any(
+                    live_sections[index].attempts >= MAX_STRUCTURAL_ATTEMPTS
+                    for index in retry_indices
+                ):
                     raise
+                for index in retry_indices:
+                    live_sections[index].draft = None
+                    live_sections[index].output_tokens = None
+                _runner_log_event(
+                    paths, chapter_num=chapter_num, stage="alignment", outcome="retry",
+                    reason=str(exc), attempt=live_sections[min(retry_indices)].attempts,
+                    message=(
+                        f"chapter {chapter_num}: alignment invariant failure; retrying "
+                        f"{len(retry_indices)} offending section(s)"
+                    ),
+                    retry_section_count=len(retry_indices),
+                )
             else:
                 break
     except (WorkerError, AlignmentInvariantError, DraftFormatError) as exc:
         log_path = exc.log_path if isinstance(exc, WorkerError) else None
+        _runner_log_event(
+            paths, chapter_num=chapter_num, stage=stage, outcome="halted",
+            reason=str(exc),
+            message=f"chapter {chapter_num}: halted at stage {stage}: {exc}",
+            error_log_path=str(log_path) if log_path is not None else None,
+        )
         with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
             conn.execute(
                 "UPDATE book_meta SET run_state = 'halted', last_error_stage = ?, "
@@ -207,6 +422,19 @@ def translate_chapter(
             "UPDATE chapters SET draft_prose = ?, draft_alignment = ?, translated_heading = ?, "
             "translation_status = 'translated', proofread_status = 'pending', needs_regen = 0 "
             "WHERE chapter_num = ?", (prose_json, alignment_json, heading, chapter_num))
+        for section in live_sections:
+            source_units = estimate_paragraphs_units(section.part)
+            if (
+                source_units <= 0
+                or section.output_tokens is None
+                or section.output_tokens <= 0
+            ):
+                continue
+            store.record_calibration_sample(
+                conn, model_id=translation_model, role="draft",
+                source_units=source_units,
+                reported_output_tokens=section.output_tokens,
+            )
         if no_review:
             # Char-ratio diagnostics apply to final_prose commits only (never Tx 1 drafts).
             diagnostic = evaluate_char_ratio_diagnostic(
@@ -315,7 +543,8 @@ def run_translation(
             results.append(translate_chapter(
                 paths, chapter_num=chapter_num, client=active_client,
                 translation_model=translation_model, cheap_model=cheap_model,
-                target_lang=target_lang, no_review=no_review, sections=sections))
+                target_lang=target_lang, no_review=no_review, sections=sections,
+                output_budget=output_budget))
     with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
         conn.execute("UPDATE book_meta SET run_state = 'idle' WHERE id = 1")
     published = bool(results) and results[-1].published
