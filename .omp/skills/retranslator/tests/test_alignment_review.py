@@ -102,12 +102,12 @@ def test_draft_payload_escapes_source_and_separates_reference_context(heading, f
         )
     )
     assert [node.tag for node in root] == [
-        "target_language",
+        "book",
         "previous_translation",
         "preceding_draft",
         "source",
     ]
-    assert root.findtext("target_language") == "de"
+    assert root.findtext("book/target_language") == "de"
     assert root.findtext("source/chapter_heading") == expected
     assert root.findtext("source/paragraph") == "月亮 <升起> & 雪停了。"
     assert root.findtext("previous_translation/paragraph") == "Vorher <damals>"
@@ -178,7 +178,7 @@ def test_draft_uses_packaged_prompt_and_utf8_stdin(language):
     def run(argv, **kwargs):
         prompt = Path(argv[argv.index("--system-prompt") + 1]).read_text(encoding="utf-8")
         payload = ElementTree.fromstring(kwargs["input"].decode("utf-8"))
-        assert payload.findtext("target_language") == language
+        assert payload.findtext("book/target_language") == language
         assert payload.findtext("source/chapter_heading") == "第1章 初遇"
         if language == "ru":
             assert FROZEN_RUSSIAN_HUMANIZER in prompt

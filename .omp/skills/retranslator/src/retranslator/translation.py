@@ -1,13 +1,19 @@
+from __future__ import annotations
+
 import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib.resources import as_file
 from importlib.resources.abc import Traversable
+from typing import TYPE_CHECKING
 from xml.etree import ElementTree
 
 from retranslator import get_package_resource
 from retranslator.omp_client import OmpClient
+
+if TYPE_CHECKING:
+    from retranslator.context import ChapterContext, GlossaryContextEntry
 
 
 @dataclass(frozen=True)
@@ -79,6 +85,48 @@ def get_draft_prompt_resource(target_lang: str) -> Traversable:
     return get_package_resource("prompts", name)
 
 
+def _add_text_element(
+    parent: ElementTree.Element,
+    tag: str,
+    value: str | None,
+) -> None:
+    if value is None or not value.strip():
+        return
+    ElementTree.SubElement(parent, tag).text = value.strip()
+
+
+def _append_glossary_entry(parent: ElementTree.Element, entry: GlossaryContextEntry) -> None:
+    node = ElementTree.SubElement(parent, "entry")
+    ElementTree.SubElement(node, "source").text = entry.source
+    ElementTree.SubElement(node, "target").text = entry.target
+    ElementTree.SubElement(node, "type").text = entry.entity_type
+    for tag, value in (
+        ("canonical_source", entry.canonical_source),
+        ("canonical_target", entry.canonical_target),
+        ("gender", entry.gender),
+        ("speech", entry.speech),
+        ("address_rules", entry.address_rules),
+        ("notes", entry.notes),
+    ):
+        _add_text_element(node, tag, value)
+    if entry.facts:
+        facts = ElementTree.SubElement(node, "facts")
+        for fact in entry.facts:
+            ElementTree.SubElement(facts, "fact").text = fact
+
+
+def _append_reference_paragraphs(
+    root: ElementTree.Element,
+    tag: str,
+    paragraphs: Sequence[str],
+) -> None:
+    if not paragraphs:
+        return
+    reference = ElementTree.SubElement(root, tag, {"usage": "reference-only"})
+    for paragraph in paragraphs:
+        ElementTree.SubElement(reference, "paragraph").text = paragraph
+
+
 def build_draft_user_payload(
     *,
     target_lang: str,
@@ -87,17 +135,67 @@ def build_draft_user_payload(
     is_first_section: bool = True,
     preceding_draft_paragraphs: Sequence[str] = (),
     previous_translation_paragraphs: Sequence[str] = (),
+    chapter_context: ChapterContext | None = None,
 ) -> str:
     root = ElementTree.Element("translation_request")
-    ElementTree.SubElement(root, "target_language").text = target_lang.strip()
-    for name, paragraphs in (
-        ("previous_translation", previous_translation_paragraphs),
-        ("preceding_draft", preceding_draft_paragraphs),
-    ):
-        if paragraphs:
-            reference = ElementTree.SubElement(root, name, {"usage": "reference-only"})
-            for paragraph in paragraphs:
-                ElementTree.SubElement(reference, "paragraph").text = paragraph
+    book = ElementTree.SubElement(root, "book")
+    resolved_target = (
+        chapter_context.book.target_lang.strip()
+        if chapter_context is not None and chapter_context.book.target_lang.strip()
+        else target_lang.strip()
+    )
+    if chapter_context is not None:
+        book_context = chapter_context.book
+        _add_text_element(book, "title", book_context.title)
+        _add_text_element(book, "author", book_context.author)
+        _add_text_element(book, "source_language", book_context.source_lang)
+        ElementTree.SubElement(book, "target_language").text = resolved_target
+        if book_context.chapter_num is not None:
+            ElementTree.SubElement(book, "chapter_number").text = str(book_context.chapter_num)
+    else:
+        ElementTree.SubElement(book, "target_language").text = resolved_target
+
+    if chapter_context is not None:
+        _add_text_element(root, "style", chapter_context.style_text)
+        if chapter_context.glossary_entries:
+            glossary = ElementTree.SubElement(root, "glossary")
+            for entry in chapter_context.glossary_entries:
+                _append_glossary_entry(glossary, entry)
+        if chapter_context.history_summaries:
+            history = ElementTree.SubElement(root, "history", {"usage": "reference-only"})
+            for summary in chapter_context.history_summaries:
+                attributes = {"num": str(summary.chapter_num)}
+                if summary.heading:
+                    attributes["heading"] = summary.heading
+                chapter = ElementTree.SubElement(history, "chapter", attributes)
+                chapter.text = summary.summary
+        if chapter_context.earlier_dialogue:
+            dialogue = ElementTree.SubElement(
+                root, "earlier_dialogue", {"usage": "reference-only"}
+            )
+            for record in chapter_context.earlier_dialogue:
+                element = ElementTree.SubElement(
+                    dialogue,
+                    "record",
+                    {
+                        "chapter": str(record.chapter_num),
+                        "match": "pair" if record.is_pair_match else "speaker",
+                    },
+                )
+                ElementTree.SubElement(element, "header").text = record.format_header()
+                ElementTree.SubElement(element, "source_excerpt").text = record.source_excerpt
+                ElementTree.SubElement(element, "target_excerpt").text = record.target_excerpt
+
+    resolved_previous: Sequence[str]
+    if previous_translation_paragraphs:
+        resolved_previous = previous_translation_paragraphs
+    elif chapter_context is not None:
+        resolved_previous = chapter_context.previous_translation_paragraphs
+    else:
+        resolved_previous = ()
+    _append_reference_paragraphs(root, "previous_translation", resolved_previous)
+    _append_reference_paragraphs(root, "preceding_draft", preceding_draft_paragraphs)
+
     source = ElementTree.SubElement(root, "source")
     heading = (original_heading or "").strip()
     if is_first_section and heading:
@@ -120,6 +218,7 @@ def draft_section(
     preceding_draft_paragraphs: Sequence[str] = (),
     previous_translation_paragraphs: Sequence[str] = (),
     stage: str = "draft",
+    chapter_context: ChapterContext | None = None,
 ) -> DraftResult:
     payload = build_draft_user_payload(
         target_lang=target_lang,
@@ -128,6 +227,7 @@ def draft_section(
         is_first_section=is_first_section,
         preceding_draft_paragraphs=preceding_draft_paragraphs,
         previous_translation_paragraphs=previous_translation_paragraphs,
+        chapter_context=chapter_context,
     )
     with as_file(get_draft_prompt_resource(target_lang)) as prompt_path:
         result = client.call_prose(
