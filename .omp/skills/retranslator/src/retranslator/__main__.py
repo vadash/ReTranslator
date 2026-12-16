@@ -5,6 +5,7 @@ from collections.abc import Sequence
 
 from retranslator.export import export_book, get_status
 from retranslator.prepare import prepare_book
+from retranslator.runner import run_translation
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -57,6 +58,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Source language code.",
     )
 
+    prepare.add_argument("--no-review", action="store_true")
+
+    translate = subparsers.add_parser("translate", help="Translate pending book chapters.")
+    translate.add_argument("book", help="Path to the source book TXT.")
+    translate.add_argument("--translation-model", default=None)
+    translate.add_argument("--cheap-model", default=None)
+    translate.add_argument("--to", default=None, metavar="LANG")
+    translate.add_argument("--no-review", action="store_true", default=None)
+
     status = subparsers.add_parser(
         "status", help="Read workspace status directly without modifying book.db."
     )
@@ -92,6 +102,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 translation_model=args.translation_model,
                 editor_model=args.editor_model,
                 cheap_model=args.cheap_model,
+                no_review=args.no_review,
+            )
+            print(summary.format_summary())
+            return 0
+        if args.command == "translate":
+            summary = run_translation(
+                args.book, translation_model=args.translation_model,
+                cheap_model=args.cheap_model, target_lang=args.to,
+                no_review=args.no_review,
             )
             print(summary.format_summary())
             return 0

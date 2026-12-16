@@ -359,7 +359,7 @@ _SPECIAL_SECTIONS = (
     ("epilogue", re.compile(r"^(?:终章|終章|尾声|尾聲|后记|後記|epilogue\b|эпилог\b)", re.IGNORECASE)),
     ("extra", re.compile(r"^(?:番外|外传|外傳|extra\b|side story\b|интерлюдия\b)", re.IGNORECASE)),
 )
-_SCENE_BREAK = re.compile(r"^(?:\*\s*){3,}$|^[-—=◇]{3,}$")
+_SCENE_BREAK = re.compile(r"^(?:\*\s*){3,}$|^(?:[-—=◇]\s*){3,}$")
 _SYNOPSIS = re.compile(
     r"^(?:内容简介|內容簡介|synopsis|аннотация)(?:\s*[:：].*)?$", re.IGNORECASE
 )
@@ -598,7 +598,7 @@ def prepare_book(
     book_path: Path | str, *, target_lang: str = "ru", manual_encoding: str | None = None,
     auto: bool = False, title: str | None = None, author: str | None = None,
     source_lang: str | None = None, translation_model: str | None = None,
-    editor_model: str | None = None, cheap_model: str | None = None,
+    editor_model: str | None = None, cheap_model: str | None = None, no_review: bool = False,
 ) -> PrepareSummary:
     paths = WorkspacePaths.for_book(book_path)
     probe = probe_encoding(paths.book_path.read_bytes(), manual_encoding=manual_encoding)
@@ -629,11 +629,12 @@ def prepare_book(
             conn.execute(
                 "INSERT INTO book_meta (id, title, author, source_path, source_lang, target_lang, "
                 "encoding_report_json, translation_model, editor_model, cheap_model, "
-                "input_budget, editor_input_budget, output_budget) "
-                "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "input_budget, editor_input_budget, output_budget, no_review) "
+                "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (title or paths.book_path.stem, author, str(paths.book_path), source_lang,
                  target_lang, report_json, translation_model, editor_model, cheap_model,
-                 DEFAULT_INPUT_BUDGET_TOKENS, EDITOR_INPUT_BUDGET_TOKENS, DEFAULT_OUTPUT_BUDGET_TOKENS),
+                 DEFAULT_INPUT_BUDGET_TOKENS, EDITOR_INPUT_BUDGET_TOKENS,
+                 DEFAULT_OUTPUT_BUDGET_TOKENS, int(no_review)),
             )
             conn.executemany(
                 "INSERT INTO chapters (chapter_num, original_heading, volume_heading, section_kind) "
