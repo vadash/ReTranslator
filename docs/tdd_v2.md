@@ -4,7 +4,7 @@
 **Target Environment:** `omp` (`oh-my-pi`) on Windows (`win32 x64`), Python `>=3.12,<3.15` (`.python-version 3.13`) with `uv` and standard-library `sqlite3`  
 **Project Root:** `C:\projects\_llm\ReTranslator`  
 **Reference Runtime Source (Read-Only):** `C:\projects\_llm\oh-my-pi`  
-**Prior Design (Preserved):** [`docs/tdd_v1.md`](tdd_v1.md)  
+**Prior Design (Archived in git history):** [`docs/tdd_v1.md` at `96fdaf5`](https://github.com/vadash/ReTranslator/blob/96fdaf5/docs/tdd_v1.md)  
 **Domain Vocabulary:** [`GLOSSARY.md`](../GLOSSARY.md) (`Alias mapping`, `Sample approval`, `Targeted repair`, `Proofreading`)  
 **Decision Priority Order:** Literary quality → Continuity → Unattended reliability → Inference cost and speed  
 
@@ -25,7 +25,7 @@ ReTranslator is a reusable `omp` skill, `/retranslator` file slash command, and 
 
 **Explicit non-goals (current scope):**
 - Production code, packaging, full-book translation runs, and production benchmarks (outside this spec).
-- Editing `docs/tdd_v1.md` or the read-only `oh-my-pi` checkout.
+- Modifying the read-only `oh-my-pi` checkout (historical V1 is archived in git history at `96fdaf5`).
 - Direct inference API calls, automatic paid/model fallback, EPUB generation, `omp` TypeScript extensions, parallel chapter translation, manual paragraph repair UX, `FTS5`, and `sqlite-vec`.
 
 ### 1.2 Epistemic Separation: Measured Behavior vs. Design Decisions vs. Provisional Calibration
