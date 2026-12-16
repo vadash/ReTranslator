@@ -99,6 +99,7 @@ class RecordedWorker:
         self.prompts = []
         self.payloads = []
         self.alignment_calls = 0
+        self.memory_calls = 0
 
     def __call__(self, argv, **kwargs):
         # A second writer must commit while the worker is outside every DB transaction.
@@ -116,8 +117,25 @@ class RecordedWorker:
             Path(argv[argv.index("--system-prompt") + 1]).read_text(encoding="utf-8")
         )
         if "--output-schema" in argv:
-            self.alignment_calls += 1
             self.schema_paths.append(argv[argv.index("--output-schema") + 1])
+            if root.tag == "memory_request":
+                self.memory_calls += 1
+                output = stream(
+                    "",
+                    data={
+                        "terms": [],
+                        "aliases": [],
+                        "character_facts": [],
+                        "dialogue_records": [],
+                        "chapter_entities": [],
+                        "summary_l0": "Summary.",
+                    },
+                    provider=provider,
+                    model=model_name,
+                    output_tokens=self.output_tokens,
+                )
+                return subprocess.CompletedProcess(argv, 0, output, b"")
+            self.alignment_calls += 1
             if self.alignment_truncations:
                 self.alignment_truncations -= 1
                 output = stream(
@@ -227,8 +245,14 @@ def test_checkpoint_and_optional_publication(tmp_path, no_review):
     assert result.chapters_translated == 2
     assert result.published is no_review
     assert paths.output_txt_path("ru").exists() is no_review
-    assert len(worker.schema_paths) == 2
-    assert len(set(worker.schema_paths)) == 1
+    if no_review:
+        assert len(worker.schema_paths) == 4
+        assert len(set(worker.schema_paths)) == 2
+        assert worker.memory_calls == 2
+    else:
+        assert len(worker.schema_paths) == 2
+        assert len(set(worker.schema_paths)) == 1
+        assert worker.memory_calls == 0
     if no_review:
         assert "Глава\n\nПеревод abcdefghij" in paths.output_txt_path("ru").read_text(
             encoding="utf-8"

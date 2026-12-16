@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from retranslator import export, store
+from retranslator import context, export, glossary, store
 from retranslator.alignment import (
     AlignmentInvariantError,
     SectionAlignmentSlice,
@@ -28,7 +28,11 @@ from retranslator.constants import (
     DRAFT_PRECEDING_PARAGRAPHS,
     MAX_STRUCTURAL_ATTEMPTS,
 )
-from retranslator.contracts import AlignmentOut
+from retranslator.contracts import AlignmentOut, MemoryOut
+from retranslator.memory import (
+    SectionMemorySlice,
+    extract_chapter_memory,
+)
 from retranslator.omp_client import OmpClient, WorkerError, WorkerTruncationError
 from retranslator.prepare import prepare_book
 from retranslator.sectioning import (
@@ -170,7 +174,7 @@ class _LiveSection:
 @dataclass(frozen=True, slots=True)
 class _ChapterLogContext:
     paths: store.WorkspacePaths
-    chapter_num: int
+    chapter_num: int | None
     active_range: str | None
 
     def log(
@@ -205,6 +209,46 @@ class _ChapterLogContext:
             logger.warning("Could not append runner log in %s: %s", self.paths.logs_dir, exc)
 
 
+def _log_override_pause(
+    paths: store.WorkspacePaths,
+    *,
+    chapter_num: int | None,
+    exc: export.OverridesValidationError,
+) -> None:
+    prefix = f"chapter {chapter_num}" if chapter_num is not None else "run"
+    _ChapterLogContext(paths, chapter_num, None).log(
+        stage="overrides",
+        outcome="paused",
+        reason=str(exc),
+        message=f"{prefix}: paused on invalid overrides/style: {exc}",
+        error_path=str(exc.path),
+        error_line=exc.line_num,
+    )
+
+
+def _load_memory_glossary_hints(
+    conn: sqlite3.Connection,
+    *,
+    chapter_num: int,
+) -> tuple[list[tuple[str, str, str]], list[tuple[str, str]]]:
+    terms = [
+        (str(source), str(target), str(entity_type))
+        for source, target, entity_type in conn.execute(
+            "SELECT source, target, type FROM glossary "
+            "WHERE origin = 'seed' OR origin_chapter_num IS NULL OR origin_chapter_num < ? "
+            "ORDER BY entity_id",
+            (chapter_num,),
+        )
+    ]
+    aliases = [
+        (str(source_alias), str(target_alias))
+        for source_alias, target_alias in conn.execute(
+            "SELECT source_alias, target_alias FROM glossary_aliases ORDER BY alias_id"
+        )
+    ]
+    return terms, aliases
+
+
 def _draft_section_with_retries(
     *,
     log_context: _ChapterLogContext,
@@ -215,6 +259,7 @@ def _draft_section_with_retries(
     original_heading: str | None,
     is_first_section: bool,
     preceding_draft_paragraphs: Sequence[str],
+    chapter_context: context.ChapterContext | None,
 ) -> DraftResult:
     while True:
         section.attempts += 1
@@ -227,6 +272,7 @@ def _draft_section_with_retries(
                 original_heading=original_heading,
                 is_first_section=is_first_section,
                 preceding_draft_paragraphs=preceding_draft_paragraphs,
+                chapter_context=chapter_context,
             )
         except DraftFormatError as exc:
             if section.attempts >= MAX_STRUCTURAL_ATTEMPTS:
@@ -269,9 +315,17 @@ def translate_chapter(
     sections: Sequence[Sequence[SourceParagraph]] | None = None,
     output_budget: int | None = None,
     alignment_input_budget: int = CHEAP_MODEL_INPUT_BUDGET_TOKENS,
+    memory_input_budget: int = CHEAP_MODEL_INPUT_BUDGET_TOKENS,
 ) -> ChapterRunResult:
     if output_budget is not None and output_budget <= 0:
         raise ValueError("output_budget must be greater than zero")
+    if memory_input_budget <= 0:
+        raise ValueError("memory_input_budget must be greater than zero")
+    try:
+        overlays = glossary.load_user_overlays(paths)
+    except export.OverridesValidationError as exc:
+        _log_override_pause(paths, chapter_num=chapter_num, exc=exc)
+        raise
     with closing(store.open_readonly(paths.db_path)) as conn, store.read_transaction(conn):
         row = conn.execute(
             "SELECT original_heading FROM chapters WHERE chapter_num = ?", (chapter_num,)
@@ -297,6 +351,16 @@ def translate_chapter(
             )
             if sections is None
             else None
+        )
+        chapter_context = context.build_chapter_context(
+            conn,
+            chapter_num=chapter_num,
+            source_text="\n\n".join(paragraph.text for paragraph in source),
+            overrides=overlays.overrides,
+            style_text=overlays.style_text,
+        )
+        existing_terms, existing_aliases = _load_memory_glossary_hints(
+            conn, chapter_num=chapter_num
         )
     if output_budget <= 0:
         raise ValueError("output_budget must be greater than zero")
@@ -366,10 +430,25 @@ def translate_chapter(
             estimated_input_tokens=fallback.estimated_input_tokens,
         )
 
+    def log_memory_fallback(fallback: OverflowFallbackResult[MemoryOut]) -> None:
+        log_context.log(
+            stage="memory",
+            outcome="section_level_fallback",
+            reason=fallback.fallback_reason or "unknown",
+            message=(
+                f"chapter {chapter_num}: memory overflow fallback "
+                f"(reason={fallback.fallback_reason}) to section-level memory extraction "
+                f"across {fallback.section_count} sections"
+            ),
+            section_count=fallback.section_count,
+            estimated_input_tokens=fallback.estimated_input_tokens,
+        )
+
     live_sections = [_LiveSection(part) for part in parts]
     heading = None
     stage = "draft"
     assembled: list[str] = []
+    extracted_memory: MemoryOut | None = None
     try:
         while True:
             assembled = []
@@ -388,6 +467,7 @@ def translate_chapter(
                             original_heading=row[0] if index == 0 else None,
                             is_first_section=index == 0,
                             preceding_draft_paragraphs=assembled[-DRAFT_PRECEDING_PARAGRAPHS:],
+                            chapter_context=chapter_context,
                         )
                     except WorkerTruncationError:
                         if len(section.part) <= 1:
@@ -470,6 +550,34 @@ def translate_chapter(
                 )
             else:
                 break
+        if no_review:
+            stage = "memory"
+            log_context.log(
+                stage="memory",
+                outcome="started",
+                message=(
+                    f"chapter {chapter_num}: extracting chapter memory from "
+                    f"{len(source)} source paragraph(s) and {len(assembled)} target paragraph(s)"
+                ),
+                section_count=len(live_sections),
+                paragraph_count=len(assembled),
+            )
+            extracted_memory = extract_chapter_memory(
+                client=client,
+                model_selector=cheap_model,
+                chapter_num=chapter_num,
+                target_lang=target_lang,
+                source_paragraphs=source,
+                target_paragraphs=assembled,
+                existing_terms=existing_terms,
+                existing_aliases=existing_aliases,
+                section_slices=[
+                    SectionMemorySlice(tuple(section.part), tuple(section.draft or ()))
+                    for section in live_sections
+                ],
+                input_budget=memory_input_budget,
+                on_overflow_fallback=log_memory_fallback,
+            )
     except (WorkerError, AlignmentInvariantError, DraftFormatError) as exc:
         log_path = exc.log_path if isinstance(exc, WorkerError) else None
         log_context.log(
@@ -522,7 +630,12 @@ def translate_chapter(
                 "UPDATE chapters SET final_prose = ?, final_alignment = ? WHERE chapter_num = ?",
                 (prose_json, alignment_json, chapter_num),
             )
-            conn.execute("DELETE FROM review_queue WHERE chapter_num = ?", (chapter_num,))
+            assert extracted_memory is not None
+            glossary.apply_chapter_memory_replacement(
+                conn,
+                chapter_num=chapter_num,
+                memory=extracted_memory,
+            )
             if diagnostic is not None:
                 conn.execute(
                     "INSERT INTO review_queue (chapter_num, para_seq, issue_type, severity, "
@@ -606,6 +719,11 @@ def run_translation(
     if output_budget is not None and output_budget <= 0:
         raise ValueError("output_budget must be greater than zero")
     paths = store.WorkspacePaths.for_book(book_path)
+    try:
+        glossary.load_user_overlays(paths)
+    except export.OverridesValidationError as exc:
+        _log_override_pause(paths, chapter_num=None, exc=exc)
+        raise
     if not paths.db_path.is_file():
         if not translation_model:
             raise ValueError("New books require --translation-model")
