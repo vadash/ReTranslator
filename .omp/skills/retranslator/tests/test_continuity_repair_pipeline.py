@@ -89,8 +89,7 @@ def identity_alignment_json(count):
     return json.dumps(
         {
             "alignments": [
-                {"source_seq": index, "target_seqs": [index]}
-                for index in range(1, count + 1)
+                {"source_seq": index, "target_seqs": [index]} for index in range(1, count + 1)
             ],
             "missing_source_quotes": [],
         }
@@ -102,7 +101,10 @@ def test_default_proofreading_repair_refreshes_memory_once_and_commits_tx2(tmp_p
 
     paths = make_paths(
         tmp_path,
-        (("Kaelen arrived at noon.",), ("Kae... Kaelen looked up.", "He looked around.", "Silence.", "The end.")),
+        (
+            ("Kaelen arrived at noon.",),
+            ("Kae... Kaelen looked up.", "He looked around.", "Silence.", "The end."),
+        ),
     )
     memory_calls = []
 
@@ -200,9 +202,13 @@ def test_default_proofreading_repair_refreshes_memory_once_and_commits_tx2(tmp_p
     assert chapter["summary_l0"] == "Refreshed after repair."
     assert meta["content_version"] == 2
     assert meta["published_version"] == 2
-    assert paths.output_txt_path("ru").read_text(encoding="utf-8").endswith(
-        "Финал К… Каэлен поднял голову.\n\nФинал Он осмотрелся.\n\nФинал Тишина.\n\n"
-        "Дополнительная строка.\n\nФинал Конец.\n"
+    assert (
+        paths.output_txt_path("ru")
+        .read_text(encoding="utf-8")
+        .endswith(
+            "Финал К… Каэлен поднял голову.\n\nФинал Он осмотрелся.\n\nФинал Тишина.\n\n"
+            "Дополнительная строка.\n\nФинал Конец.\n"
+        )
     )
     assert [request_chapter(root) for root in worker.focused_review_roots] == [2]
     assert worker.focused_review_models == [CHEAP_MODEL]
@@ -266,9 +272,9 @@ def test_no_review_q140_surface_defect_repairs_without_focused_review(tmp_path):
 
     def repair_responder(root):
         repair_requests.append(root)
-        assert [node.attrib["issue_type"] for node in root.findall("./confirmed_defects/defect")] == [
-            "grammar_agreement"
-        ]
+        assert [
+            node.attrib["issue_type"] for node in root.findall("./confirmed_defects/defect")
+        ] == ["grammar_agreement"]
         return {
             "action": "REPLACE",
             "replacement_paragraphs": ["Он пришёл домой.", rosenthal, "Финал."],
@@ -380,11 +386,15 @@ def test_memory_refresh_falls_back_to_sections_when_repaired_targets_overflow(tm
         "Исправлено Он осмотрелся.",
     ]
     assert chapter["summary_l0"] == "Refreshed after repair."
-    assert [targets for targets in memory_calls if targets and targets[0].startswith("Черновик ")] == [
+    assert [
+        targets for targets in memory_calls if targets and targets[0].startswith("Черновик ")
+    ] == [
         ["Черновик Он пришли домой."],
         ["Черновик Он осмотрелся."],
     ]
-    assert [targets for targets in memory_calls if targets and targets[0].startswith("Исправлено ")] == [
+    assert [
+        targets for targets in memory_calls if targets and targets[0].startswith("Исправлено ")
+    ] == [
         ["Исправлено Он пришёл домой."],
         ["Исправлено Он осмотрелся."],
     ]
@@ -534,7 +544,10 @@ def test_mixed_repair_windows_cap_and_rejected_gate_persist_advisories_and_fix(t
         "SELECT para_seq, issue_type, severity, source_stage, status FROM review_queue "
         "ORDER BY para_seq",
     )
-    assert [(row["para_seq"], row["issue_type"], row["severity"], row["source_stage"], row["status"]) for row in advisories] == [
+    assert [
+        (row["para_seq"], row["issue_type"], row["severity"], row["source_stage"], row["status"])
+        for row in advisories
+    ] == [
         (9, "grammar_agreement", "advisory", "repair_escalated", "open"),
         (15, "grammar_agreement", "advisory", "repair_escalated", "open"),
         (22, "grammar_agreement", "advisory", "repair_escalated", "open"),

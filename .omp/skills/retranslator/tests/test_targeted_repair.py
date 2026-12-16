@@ -91,8 +91,7 @@ class StructuredWorker:
 def identity_alignment(count):
     return AlignmentOut(
         alignments=[
-            AlignmentRow(source_seq=index, target_seqs=[index])
-            for index in range(1, count + 1)
+            AlignmentRow(source_seq=index, target_seqs=[index]) for index in range(1, count + 1)
         ],
         missing_source_quotes=[],
     )
@@ -891,6 +890,7 @@ def test_editor_worker_error_propagates():
         make_defect("d1", target_para_seqs=(1,)),
         make_defect("d2", target_para_seqs=(7,)),
     ]
+
     def failing_repair(root):
         raise WorkerInvocationError("editor worker failed")
 
@@ -940,5 +940,3 @@ def test_repair_budget_exceeded_escalates_without_calling_editor():
     assert worker.repair_calls == 0
     assert len(outcome.advisory_reviews) == 1
     assert len(outcome.advisory_conflicts) == 1
-
-

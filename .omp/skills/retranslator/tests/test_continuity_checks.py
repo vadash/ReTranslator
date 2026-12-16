@@ -335,9 +335,7 @@ def test_stem_lookback_flags_cjk_stem_rendering_conflict_and_keeps_links_separat
         "Путь был долог.",
         "Силвервотч возвышался.",
     ]
-    memory = MemoryOut(
-        terms=[MemoryTerm(source="银望城", target="Силвервотч", type="place")]
-    )
+    memory = MemoryOut(terms=[MemoryTerm(source="银望城", target="Силвервотч", type="place")])
     evidence = make_evidence(
         terms={"银望城": term("银望城", "Силвервотч", in_prompt=True)},
         prompt_terms=("银望城",),
@@ -377,9 +375,7 @@ def test_stem_lookback_passes_consistent_inflected_rendering_and_alphabetic_stem
         "Цитадель Силвервотч стояла.",
     ]
     memory = MemoryOut(
-        terms=[
-            MemoryTerm(source="Silverwatch Citadel", target="Силвервотч", type="organization")
-        ]
+        terms=[MemoryTerm(source="Silverwatch Citadel", target="Силвервотч", type="organization")]
     )
     links, findings = detect_stem_lookback_conflicts(
         source_paragraphs=source,
@@ -430,9 +426,7 @@ def test_stem_lookback_flags_divergent_aligned_rendering_despite_matching_stem_g
             "silverwatch citadel": term(
                 "Silverwatch Citadel", "Силвервотч", entity_type="organization"
             ),
-            "silverwatch": term(
-                "Silverwatch", "Силвервотч", entity_type="organization"
-            ),
+            "silverwatch": term("Silverwatch", "Силвервотч", entity_type="organization"),
         }
     )
 
@@ -473,9 +467,7 @@ def test_stem_lookback_accepts_matching_aligned_rendering_despite_differing_stem
             "silverwatch citadel": term(
                 "Silverwatch Citadel", "Силвервотч", entity_type="organization"
             ),
-            "silverwatch": term(
-                "Silverwatch", "Серебряный Дозор", entity_type="organization"
-            ),
+            "silverwatch": term("Silverwatch", "Серебряный Дозор", entity_type="organization"),
         }
     )
 
@@ -542,9 +534,7 @@ def test_pause_spelling_validates_joined_target_against_canonical_and_preserves_
 def test_pause_spelling_uses_missing_evidence_provenance_without_eligible_term():
     source = [SourceParagraph(1, "Ka... Kaelen looked up.", False)]
     target = ["К… Каэен поднял голову."]
-    memory = MemoryOut(
-        terms=[MemoryTerm(source="Kaelen", target="Каэлен", type="character")]
-    )
+    memory = MemoryOut(terms=[MemoryTerm(source="Kaelen", target="Каэлен", type="character")])
 
     findings = detect_pause_spelling_conflicts(
         source_paragraphs=source,
@@ -643,15 +633,109 @@ def test_register_tracking_scopes_explicit_address_change_to_current_scene():
     assert findings[0].observed_target == "ty"
 
 
+def test_register_tracking_uses_latest_prior_given_name_baseline():
+    older = prior_dialogue(
+        chapter_num=1,
+        addressee="Herr Schmidt",
+        addressee_entity_id=2,
+        title_used="Herr",
+        register="vy",
+    )
+    newer = prior_dialogue(
+        chapter_num=2,
+        addressee="Hans",
+        addressee_entity_id=2,
+        title_used=None,
+        register="vy",
+    )
+    current = current_dialogue(
+        addressee="Hans",
+        addressee_canonical="Hans",
+        title_used=None,
+        register="vy",
+        source_excerpt="Hans",
+    )
+    findings = detect_register_conflicts(
+        chapter_num=3,
+        source_paragraphs=[SourceParagraph(1, "Hans.", False)],
+        target_paragraphs=["Ханс."],
+        alignment=alignment_for(1),
+        memory=MemoryOut(dialogue_records=[current]),
+        evidence=make_evidence(
+            dialogue={("alice", "hans"): (older, newer)},
+            terms={
+                "hans": term("Hans", "Ханс", entity_type="character", entity_id=2),
+            },
+        ),
+    )
+    assert findings == []
+
+
+def test_register_tracking_respects_explicit_address_change_for_title_and_given_name():
+    prior = prior_dialogue(
+        addressee="Herr Schmidt",
+        addressee_entity_id=2,
+        title_used="Herr",
+        register="vy",
+    )
+    shifted = current_dialogue(
+        addressee="Ганс",
+        addressee_canonical="Ганс",
+        title_used=None,
+        register="ty",
+        source_excerpt="— Зови меня просто Ганс, — сказал он.",
+        russian_excerpt="— Зови меня просто Ганс, — сказал он.",
+    )
+    retitled = current_dialogue(
+        addressee="Ганс",
+        addressee_canonical="Ганс",
+        title_used="Doctor",
+        register="ty",
+        source_excerpt="— Зови меня просто Ганс, — сказал он.",
+        russian_excerpt="— Зови меня просто Ганс, — сказал он.",
+    )
+    unmotivated = current_dialogue(
+        addressee="Ганс",
+        addressee_canonical="Ганс",
+        title_used="Doctor",
+        register="ty",
+        source_excerpt="Hi",
+        russian_excerpt="Привет.",
+    )
+    source = [
+        SourceParagraph(1, "— Зови меня просто Ганс, — сказал он.", False),
+        SourceParagraph(2, "***", True),
+        SourceParagraph(3, "Hi", False),
+    ]
+    target = ["— Зови меня просто Ганс, — сказал он.", "***", "Привет."]
+    findings = detect_register_conflicts(
+        chapter_num=3,
+        source_paragraphs=source,
+        target_paragraphs=target,
+        alignment=alignment_for(3),
+        memory=MemoryOut(dialogue_records=[shifted, retitled, unmotivated]),
+        evidence=make_evidence(
+            dialogue={("alice", "ганс"): (prior,)},
+            terms={
+                "ганс": term("Ганс", "Ганс", entity_type="character", entity_id=2),
+            },
+        ),
+    )
+    assert [finding for finding in findings if finding.source_excerpt != "Hi"] == []
+    assert len(findings) == 3
+    reasons = [finding.reason.casefold() for finding in findings]
+    assert any("register" in reason for reason in reasons)
+    assert any("title" in reason for reason in reasons)
+    assert any("given name" in reason for reason in reasons)
+
+
 def test_register_tracking_keeps_pairs_independent_and_checks_title_and_given_name():
     prior_bob = prior_dialogue(addressee="Bob", addressee_entity_id=2, register="vy")
     prior_carol = prior_dialogue(
         speaker="Alice", addressee="Carol", addressee_entity_id=3, register="ty"
     )
     current_bob = current_dialogue(addressee="Bob", addressee_canonical="Bob", register="ty")
-    current_carol = current_dialogue(
-        addressee="Carol", addressee_canonical="Carol", register="ty"
-    )
+    current_carol = current_dialogue(addressee="Carol", addressee_canonical="Carol", register="ty")
     memory = MemoryOut(dialogue_records=[current_bob, current_carol])
     evidence = make_evidence(
         dialogue={
@@ -739,9 +823,7 @@ def test_register_ambiguity_does_not_short_circuit_title_and_given_name_checks(
             dialogue={("alice", "müller"): (prior,)},
             terms={
                 "müller": term("Müller", "Мюллер", entity_type="character", entity_id=2),
-                "schmidt": term(
-                    "Schmidt", "Шмидт", entity_type="character", entity_id=2
-                ),
+                "schmidt": term("Schmidt", "Шмидт", entity_type="character", entity_id=2),
             },
         ),
     )
@@ -844,17 +926,23 @@ def test_q140_filter_accepts_russian_shorthand_rosenthal_and_keeps_other_languag
             reason="Punctuation",
         ),
     ]
-    assert filter_q140_surface_defects(
-        defects, target_paragraphs=target_paragraphs, target_lang="ru-RU", alignment=alignment
-    ) == []
-    assert len(
+    assert (
         filter_q140_surface_defects(
-            defects,
-            target_paragraphs=target_paragraphs,
-            target_lang="en",
-            alignment=alignment,
+            defects, target_paragraphs=target_paragraphs, target_lang="ru-RU", alignment=alignment
         )
-    ) == 2
+        == []
+    )
+    assert (
+        len(
+            filter_q140_surface_defects(
+                defects,
+                target_paragraphs=target_paragraphs,
+                target_lang="en",
+                alignment=alignment,
+            )
+        )
+        == 2
+    )
 
 
 def test_focused_review_payload_contains_only_conflicting_passages_and_respects_budget():
@@ -1042,9 +1130,7 @@ def test_run_checks_routes_continuity_conflicts_through_focused_review_then_merg
             ]
         ),
     )
-    evidence = make_evidence(
-        terms={"kaelen": term("Kaelen", "Каэлен", entity_type="character")}
-    )
+    evidence = make_evidence(terms={"kaelen": term("Kaelen", "Каэлен", entity_type="character")})
     original_source = [paragraph.text for paragraph in source]
     original_target = list(target)
 
@@ -1097,12 +1183,8 @@ def test_run_checks_routes_continuity_conflicts_through_focused_review_then_merg
 def test_run_checks_ignores_unconfirmed_focused_review_decision():
     source = [SourceParagraph(1, "Ka... Kaelen looked up.", False)]
     target = ["К… Каэен поднял голову."]
-    memory = MemoryOut(
-        terms=[MemoryTerm(source="Kaelen", target="Каэлен", type="character")]
-    )
-    evidence = make_evidence(
-        terms={"kaelen": term("Kaelen", "Каэлен", entity_type="character")}
-    )
+    memory = MemoryOut(terms=[MemoryTerm(source="Kaelen", target="Каэлен", type="character")])
+    evidence = make_evidence(terms={"kaelen": term("Kaelen", "Каэлен", entity_type="character")})
     worker = StructuredWorker(
         lambda root: {
             "decisions": [

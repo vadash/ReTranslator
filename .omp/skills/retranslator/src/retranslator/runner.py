@@ -639,8 +639,8 @@ def _run_post_memory_continuity_and_repair(
         current_targets = list(target_paragraphs)
         current_alignment = alignment
         current_memory = memory
-        advisory_reviews = list(checks.advisory_reviews)
-        advisory_conflicts = list(checks.advisory_conflicts)
+        advisory_reviews: list[AdvisoryReviewItem] = []
+        advisory_conflicts: list[AdvisoryConflictItem] = []
         if checks.confirmed_defects:
             set_stage("repair")
             log_context.log(
@@ -951,6 +951,7 @@ def translate_chapter(
     if editor_input_budget <= 0:
         raise ValueError("editor_input_budget must be greater than zero")
     log_context = _ChapterLogContext(paths, chapter_num, active_range)
+    stage = "draft"
 
     def update_stage(next_stage: str) -> None:
         nonlocal stage
@@ -983,6 +984,23 @@ def translate_chapter(
             section_count=fallback.section_count,
             estimated_input_tokens=fallback.estimated_input_tokens,
         )
+
+    post_repair_context = _PostMemoryRepairContext(
+        paths=paths,
+        log_context=log_context,
+        client=client,
+        cheap_model=cheap_model,
+        editor_model=editor_model,
+        chapter_num=chapter_num,
+        target_lang=target_lang,
+        source_paragraphs=source,
+        existing_terms=existing_terms,
+        existing_aliases=existing_aliases,
+        alignment_input_budget=alignment_input_budget,
+        memory_input_budget=memory_input_budget,
+        repair_input_budget=repair_input_budget,
+        on_memory_fallback=log_memory_fallback,
+    )
 
     skip_draft = (
         not no_review and row[1] == "translated" and not bool(row[2]) and row[4] is not None
@@ -1191,22 +1209,6 @@ def translate_chapter(
         alignment_json = alignment.model_dump_json()
         if no_review:
             assert extracted_memory is not None
-            post_repair_context = _PostMemoryRepairContext(
-                paths=paths,
-                log_context=log_context,
-                client=client,
-                cheap_model=cheap_model,
-                editor_model=editor_model,
-                chapter_num=chapter_num,
-                target_lang=target_lang,
-                source_paragraphs=source,
-                existing_terms=existing_terms,
-                existing_aliases=existing_aliases,
-                alignment_input_budget=alignment_input_budget,
-                memory_input_budget=memory_input_budget,
-                repair_input_budget=repair_input_budget,
-                on_memory_fallback=log_memory_fallback,
-            )
             post_repair = _run_post_memory_continuity_and_repair(
                 post_repair_context,
                 target_paragraphs=assembled,
@@ -1533,22 +1535,6 @@ def translate_chapter(
         ) from exc
     assert revised_alignment is not None
     assert extracted_memory is not None
-    post_repair_context = _PostMemoryRepairContext(
-        paths=paths,
-        log_context=log_context,
-        client=client,
-        cheap_model=cheap_model,
-        editor_model=editor_model,
-        chapter_num=chapter_num,
-        target_lang=target_lang,
-        source_paragraphs=source,
-        existing_terms=existing_terms,
-        existing_aliases=existing_aliases,
-        alignment_input_budget=alignment_input_budget,
-        memory_input_budget=memory_input_budget,
-        repair_input_budget=repair_input_budget,
-        on_memory_fallback=log_memory_fallback,
-    )
     post_repair = _run_post_memory_continuity_and_repair(
         post_repair_context,
         target_paragraphs=assembled_revised,

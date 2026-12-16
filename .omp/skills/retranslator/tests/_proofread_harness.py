@@ -377,9 +377,7 @@ class PipelineWorker(FakeWorker):
         self.paths = paths
         self.draft_texts = iter(draft_texts) if draft_texts is not None else None
         self.draft_responder = draft_responder
-        self.proofread_actions = (
-            list(proofread_actions) if proofread_actions is not None else None
-        )
+        self.proofread_actions = list(proofread_actions) if proofread_actions is not None else None
         self.proofread_responder = proofread_responder
         self.memory_data = list(memory_data) if memory_data is not None else None
         self.memory_responder = memory_responder

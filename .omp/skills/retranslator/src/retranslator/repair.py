@@ -79,9 +79,7 @@ def batch_repair_windows(
     context = max(0, context_paragraphs)
     entries: list[tuple[int, int, int, ConfirmedDefect]] = []
     for order, defect in enumerate(defects):
-        valid_seqs = [
-            seq for seq in defect.target_para_seqs if 1 <= seq <= paragraph_count
-        ]
+        valid_seqs = [seq for seq in defect.target_para_seqs if 1 <= seq <= paragraph_count]
         if valid_seqs:
             low = min(valid_seqs)
             high = max(valid_seqs)
@@ -195,9 +193,7 @@ def _render_repair_payload(
         paragraph = source_by_seq.get(seq)
         if paragraph is None:
             continue
-        ElementTree.SubElement(
-            source_context, "paragraph", {"seq": str(seq)}
-        ).text = paragraph.text
+        ElementTree.SubElement(source_context, "paragraph", {"seq": str(seq)}).text = paragraph.text
 
     target_window = ElementTree.SubElement(root, "target_window")
     for seq in range(window.start_seq, window.end_seq + 1):
@@ -231,9 +227,7 @@ def _render_repair_payload(
             ElementTree.SubElement(node, "entity_id").text = str(defect.entity_id)
         if defect.provenance is not None:
             ElementTree.SubElement(node, "provenance").text = defect.provenance
-        ElementTree.SubElement(node, "affects_memory").text = str(
-            defect.affects_memory
-        ).lower()
+        ElementTree.SubElement(node, "affects_memory").text = str(defect.affects_memory).lower()
 
     if include_constraints and (terms or dialogues):
         constraints = ElementTree.SubElement(root, "eligible_constraints")
@@ -497,15 +491,11 @@ def run_targeted_repair(
                 window_index=window.window_index,
                 start_seq=window.start_seq + offset_delta,
                 end_seq=window.end_seq + offset_delta,
-                defects=tuple(
-                    _shift_defect(defect, offset_delta) for defect in window.defects
-                ),
+                defects=tuple(_shift_defect(defect, offset_delta) for defect in window.defects),
             )
             defect_ids = tuple(defect.defect_id for defect in shifted_window.defects)
             if repair_calls_made >= max_repair_calls:
-                reason = (
-                    f"Repair call cap of {max_repair_calls} reached for this chapter"
-                )
+                reason = f"Repair call cap of {max_repair_calls} reached for this chapter"
                 _record_advisory_window(
                     records=records,
                     advisory_reviews=advisory_reviews,
@@ -575,9 +565,7 @@ def run_targeted_repair(
 
             replacement = list(repair_out.replacement_paragraphs)
             if not replacement or any(not paragraph.strip() for paragraph in replacement):
-                reason = (
-                    "Rejected replacement: replacement_paragraphs must be non-empty paragraphs"
-                )
+                reason = "Rejected replacement: replacement_paragraphs must be non-empty paragraphs"
                 _record_advisory_window(
                     records=records,
                     advisory_reviews=advisory_reviews,

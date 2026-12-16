@@ -185,8 +185,6 @@ class ContinuityCheckResult:
     raw_findings: list[ContinuityFinding]
     focused_review_decisions: list[FocusedReviewDecision]
     confirmed_defects: list[ConfirmedDefect]
-    advisory_reviews: list[AdvisoryReviewItem]
-    advisory_conflicts: list[AdvisoryConflictItem]
 
 
 def _normalize(value: str) -> str:
@@ -234,14 +232,11 @@ def load_eligible_evidence(
     prompt_term_keys: Collection[str] = frozenset(),
     prompt_dialogue_pairs: Collection[tuple[str, str]] = frozenset(),
 ) -> EligibleEvidence:
-    normalized_prompt_terms = frozenset(
-        key for raw in prompt_term_keys if (key := _normalize(raw))
-    )
+    normalized_prompt_terms = frozenset(key for raw in prompt_term_keys if (key := _normalize(raw)))
     normalized_prompt_pairs = frozenset(
         (speaker_key, addressee_key)
         for speaker, addressee in prompt_dialogue_pairs
-        if (speaker_key := _normalize(speaker))
-        and (addressee_key := _normalize(addressee))
+        if (speaker_key := _normalize(speaker)) and (addressee_key := _normalize(addressee))
     )
 
     overrides = load_glossary_overrides(Path(overrides_path))
@@ -326,20 +321,18 @@ def load_eligible_evidence(
         addressee_key = _normalize(str(addressee_form))
         pair = (speaker_key, addressee_key)
         register_text = str(register)
-        register_value = (
+        register_value: DialogueRegister = (
             cast(DialogueRegister, register_text)
             if register_text in DIALOGUE_REGISTERS
-            else cast(DialogueRegister, "unknown")
+            else "unknown"
         )
-        record = EligibleDialogueRecord(
+        dialogue_record = EligibleDialogueRecord(
             chapter_num=int(record_chapter),
             speaker_key=speaker_key,
             addressee_key=addressee_key,
             source_speaker_form=str(speaker_form),
             source_addressee_form=str(addressee_form),
-            speaker_entity_id=(
-                int(speaker_entity_id) if speaker_entity_id is not None else None
-            ),
+            speaker_entity_id=(int(speaker_entity_id) if speaker_entity_id is not None else None),
             addressee_entity_id=(
                 int(addressee_entity_id) if addressee_entity_id is not None else None
             ),
@@ -349,24 +342,20 @@ def load_eligible_evidence(
             russian_excerpt=str(russian_excerpt),
             in_prompt=pair in normalized_prompt_pairs,
         )
-        grouped_dialogue.setdefault(pair, []).append(record)
+        grouped_dialogue.setdefault(pair, []).append(dialogue_record)
 
     return EligibleEvidence(
         chapter_num=chapter_num,
         terms_by_key=terms_by_key,
         aliases_by_key=aliases_by_key,
-        dialogue_by_pair={
-            pair: tuple(records) for pair, records in grouped_dialogue.items()
-        },
+        dialogue_by_pair={pair: tuple(records) for pair, records in grouped_dialogue.items()},
         prompt_term_keys=normalized_prompt_terms,
         prompt_dialogue_pairs=normalized_prompt_pairs,
     )
 
 
 def _target_seqs_by_source(alignment: AlignmentOut) -> dict[int, tuple[int, ...]]:
-    return {
-        row.source_seq: tuple(row.target_seqs) for row in alignment.alignments
-    }
+    return {row.source_seq: tuple(row.target_seqs) for row in alignment.alignments}
 
 
 def _source_seqs_by_target(alignment: AlignmentOut) -> dict[int, tuple[int, ...]]:
@@ -379,9 +368,7 @@ def _source_seqs_by_target(alignment: AlignmentOut) -> dict[int, tuple[int, ...]
 
 def _target_excerpt(target_paragraphs: Sequence[str], seqs: Sequence[int]) -> str:
     return "\n".join(
-        target_paragraphs[seq - 1]
-        for seq in seqs
-        if 1 <= seq <= len(target_paragraphs)
+        target_paragraphs[seq - 1] for seq in seqs if 1 <= seq <= len(target_paragraphs)
     )
 
 
@@ -522,45 +509,54 @@ def _stem_for_full_name(source_term: str) -> str | None:
     return tokens[0]
 
 
-def _full_name_candidates(
+def _merged_name_candidates(
     memory: MemoryOut,
     evidence: EligibleEvidence,
+    *,
+    entity_types: Collection[str] | None = None,
 ) -> list[tuple[str, str, str, int | None]]:
     candidates: dict[str, tuple[str, str, str, int | None]] = {}
+
+    def is_eligible_type(entity_type: str) -> bool:
+        return entity_types is None or entity_type in entity_types
+
     for term in memory.terms:
-        if term.type not in ("place", "organization"):
+        if not is_eligible_type(term.type):
             continue
         key = _normalize(term.source)
         if not key:
             continue
-        eligible = _lookup_term(evidence, key)
-        expected = eligible.target_term if eligible is not None else term.target.strip()
+        candidates[key] = (term.source.strip(), term.target.strip(), term.type, None)
+    for alias in memory.aliases:
+        if not is_eligible_type("other"):
+            continue
+        key = _normalize(alias.source_alias)
+        if not key or key in candidates:
+            continue
         candidates[key] = (
-            term.source.strip(),
-            expected,
-            term.type,
-            eligible.entity_id if eligible is not None else None,
+            alias.source_alias.strip(),
+            alias.target_alias.strip(),
+            "other",
+            None,
         )
     for mapping in (evidence.terms_by_key, evidence.aliases_by_key):
         for key, eligible in mapping.items():
-            if eligible.entity_type not in ("place", "organization"):
+            if not is_eligible_type(eligible.entity_type):
                 continue
-            if key in candidates:
-                source, _, entity_type, entity_id = candidates[key]
-                candidates[key] = (
-                    source,
-                    eligible.target_term.strip(),
-                    entity_type,
-                    eligible.entity_id if eligible.entity_id is not None else entity_id,
-                )
-            else:
-                candidates[key] = (
-                    eligible.source_term.strip(),
-                    eligible.target_term.strip(),
-                    eligible.entity_type,
-                    eligible.entity_id,
-                )
+            candidates[key] = (
+                eligible.source_term.strip(),
+                eligible.target_term.strip(),
+                eligible.entity_type,
+                eligible.entity_id,
+            )
     return list(candidates.values())
+
+
+def _full_name_candidates(
+    memory: MemoryOut,
+    evidence: EligibleEvidence,
+) -> list[tuple[str, str, str, int | None]]:
+    return _merged_name_candidates(memory, evidence, entity_types=("place", "organization"))
 
 
 def detect_stem_lookback_conflicts(
@@ -671,26 +667,7 @@ def _canonical_name_pairs(
     memory: MemoryOut,
     evidence: EligibleEvidence,
 ) -> list[tuple[str, str, str, int | None]]:
-    entries: dict[str, tuple[str, str, str, int | None]] = {}
-    for mapping in (evidence.terms_by_key, evidence.aliases_by_key):
-        for key, eligible in mapping.items():
-            entries[key] = (
-                eligible.source_term.strip(),
-                eligible.target_term.strip(),
-                eligible.entity_type,
-                eligible.entity_id,
-            )
-    for term in memory.terms:
-        key = _normalize(term.source)
-        if not key or key in entries:
-            continue
-        entries[key] = (term.source.strip(), term.target.strip(), term.type, None)
-    for alias in memory.aliases:
-        key = _normalize(alias.source_alias)
-        if not key or key in entries:
-            continue
-        entries[key] = (alias.source_alias.strip(), alias.target_alias.strip(), "other", None)
-    return list(entries.values())
+    return _merged_name_candidates(memory, evidence)
 
 
 def _find_source_pause_occurrences(text: str, name: str) -> list[tuple[int, int]]:
@@ -704,11 +681,7 @@ def _find_source_pause_occurrences(text: str, name: str) -> list[tuple[int, int]
         prefix = re.escape(name[:split_index])
         suffix = re.escape(name[split_index:])
         full_restart = re.compile(
-            prefix_boundary
-            + prefix
-            + _SOURCE_PAUSE_PATTERN
-            + re.escape(name)
-            + suffix_boundary,
+            prefix_boundary + prefix + _SOURCE_PAUSE_PATTERN + re.escape(name) + suffix_boundary,
             re.IGNORECASE,
         )
         split_pattern = re.compile(
@@ -783,9 +756,7 @@ def detect_pause_spelling_conflicts(
             source_spans = _find_source_pause_occurrences(paragraph.text, source_term)
             if not source_spans:
                 continue
-            target_seqs = _fallback_target_seqs(
-                target_by_source, paragraph.seq, target_paragraphs
-            )
+            target_seqs = _fallback_target_seqs(target_by_source, paragraph.seq, target_paragraphs)
             for target_seq in target_seqs:
                 if not 1 <= target_seq <= len(target_paragraphs):
                     continue
@@ -857,9 +828,7 @@ def _scene_paragraphs_for_seqs(
     source_paragraphs: Sequence[SourceParagraph],
     seqs: Sequence[int],
 ) -> list[SourceParagraph]:
-    index_by_seq = {
-        paragraph.seq: index for index, paragraph in enumerate(source_paragraphs)
-    }
+    index_by_seq = {paragraph.seq: index for index, paragraph in enumerate(source_paragraphs)}
     selected: set[int] = set()
     for seq in seqs:
         index = index_by_seq.get(seq)
@@ -869,10 +838,7 @@ def _scene_paragraphs_for_seqs(
         while start > 0 and not source_paragraphs[start - 1].is_scene_break:
             start -= 1
         end = index
-        while (
-            end + 1 < len(source_paragraphs)
-            and not source_paragraphs[end + 1].is_scene_break
-        ):
+        while end + 1 < len(source_paragraphs) and not source_paragraphs[end + 1].is_scene_break:
             end += 1
         for scene_index in range(start, end + 1):
             if not source_paragraphs[scene_index].is_scene_break:
@@ -886,9 +852,7 @@ def _has_explicit_address_change(
     record_excerpt: str,
 ) -> bool:
     scene_paragraphs = _scene_paragraphs_for_seqs(source_paragraphs, source_seqs)
-    if not source_seqs and not any(
-        paragraph.is_scene_break for paragraph in source_paragraphs
-    ):
+    if not source_seqs and not any(paragraph.is_scene_break for paragraph in source_paragraphs):
         scene_paragraphs = list(source_paragraphs)
     for text in (record_excerpt, *(paragraph.text for paragraph in scene_paragraphs)):
         if any(pattern.search(text) for pattern in _EXPLICIT_ADDRESS_CHANGE_PATTERNS):
@@ -999,9 +963,7 @@ def detect_register_conflicts(
         speaker_key = _normalize(record.source_speaker_form)
         addressee_key = _normalize(record.source_addressee_form)
         speaker_canonical_key = (
-            _normalize(record.speaker_canonical_source)
-            if record.speaker_canonical_source
-            else ""
+            _normalize(record.speaker_canonical_source) if record.speaker_canonical_source else ""
         )
         addressee_canonical_key = (
             _normalize(record.addressee_canonical_source)
@@ -1009,9 +971,7 @@ def detect_register_conflicts(
             else ""
         )
         speaker_keys = {key for key in (speaker_key, speaker_canonical_key) if key}
-        addressee_keys = {
-            key for key in (addressee_key, addressee_canonical_key) if key
-        }
+        addressee_keys = {key for key in (addressee_key, addressee_canonical_key) if key}
         speaker_entity_id = _resolve_evidence_entity_id(
             evidence,
             source_form=record.source_speaker_form,
@@ -1032,10 +992,7 @@ def detect_register_conflicts(
                     _normalize(prior.source_speaker_form),
                 }
                 & speaker_keys
-                or (
-                    speaker_entity_id is not None
-                    and prior.speaker_entity_id == speaker_entity_id
-                )
+                or (speaker_entity_id is not None and prior.speaker_entity_id == speaker_entity_id)
             )
             and (
                 {
@@ -1061,9 +1018,7 @@ def detect_register_conflicts(
             dict.fromkeys(
                 seq
                 for source_seq in source_seqs
-                for seq in _fallback_target_seqs(
-                    target_by_source, source_seq, target_paragraphs
-                )
+                for seq in _fallback_target_seqs(target_by_source, source_seq, target_paragraphs)
             )
         )
         if not target_seqs:
@@ -1084,9 +1039,7 @@ def detect_register_conflicts(
         pair_keys.discard(("", ""))
         provenance = _dialogue_provenance(matched_prior, pair_keys, evidence)
         resolved_addressee_id = (
-            addressee_entity_id
-            if addressee_entity_id is not None
-            else latest.addressee_entity_id
+            addressee_entity_id if addressee_entity_id is not None else latest.addressee_entity_id
         )
 
         if (
@@ -1107,8 +1060,7 @@ def detect_register_conflicts(
                     entity_id=resolved_addressee_id,
                     provenance=provenance,
                     reason=(
-                        "Ambiguous attribution or unresolved address register "
-                        "for dialogue pair"
+                        "Ambiguous attribution or unresolved address register for dialogue pair"
                     ),
                 )
             )
@@ -1152,7 +1104,8 @@ def detect_register_conflicts(
             else None
         )
         if (
-            prior_title_record is not None
+            not explicit_address_change
+            and prior_title_record is not None
             and current_title is not None
             and _normalize(prior_title_record.title_used or "") != _normalize(current_title)
         ):
@@ -1175,16 +1128,11 @@ def detect_register_conflicts(
                 )
             )
 
-        prior_given = _given_name(
-            prior_title_record.source_addressee_form
-            if prior_title_record is not None
-            and prior_title_record.source_addressee_form
-            else latest.source_addressee_form,
-            prior_title_record.title_used if prior_title_record is not None else None,
-        )
+        prior_given = _given_name(latest.source_addressee_form, latest.title_used)
         current_given = _given_name(record.source_addressee_form, current_title)
         if (
-            prior_given
+            not explicit_address_change
+            and prior_given
             and current_given
             and prior_given != current_given
             and prior_given not in current_given
@@ -1203,8 +1151,7 @@ def detect_register_conflicts(
                     entity_id=resolved_addressee_id,
                     provenance=provenance,
                     reason=(
-                        f"Given name change in address from {prior_given!r} "
-                        f"to {current_given!r}"
+                        f"Given name change in address from {prior_given!r} to {current_given!r}"
                     ),
                 )
             )
@@ -1291,9 +1238,9 @@ def _render_focused_review_payload(
             if paragraph is None:
                 continue
             included_source = True
-            ElementTree.SubElement(
-                source_node, "paragraph", {"seq": str(seq)}
-            ).text = _clip_text(paragraph.text, max_chars)
+            ElementTree.SubElement(source_node, "paragraph", {"seq": str(seq)}).text = _clip_text(
+                paragraph.text, max_chars
+            )
         if not included_source and finding.source_excerpt:
             ElementTree.SubElement(source_node, "excerpt").text = _clip_text(
                 finding.source_excerpt, max_chars
@@ -1304,9 +1251,9 @@ def _render_focused_review_payload(
             if not 1 <= seq <= len(target_paragraphs):
                 continue
             included_target = True
-            ElementTree.SubElement(
-                target_node, "paragraph", {"seq": str(seq)}
-            ).text = _clip_text(target_paragraphs[seq - 1], max_chars)
+            ElementTree.SubElement(target_node, "paragraph", {"seq": str(seq)}).text = _clip_text(
+                target_paragraphs[seq - 1], max_chars
+            )
         if not included_target and finding.target_excerpt:
             ElementTree.SubElement(target_node, "excerpt").text = _clip_text(
                 finding.target_excerpt, max_chars
@@ -1485,6 +1432,4 @@ def run_continuity_and_surface_checks(
         raw_findings=raw_findings,
         focused_review_decisions=list(focused_out.decisions),
         confirmed_defects=confirmed,
-        advisory_reviews=[],
-        advisory_conflicts=[],
     )
