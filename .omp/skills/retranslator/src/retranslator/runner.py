@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from retranslator import context, export, glossary, store
+from retranslator import context, continuity, export, glossary, repair, store
 from retranslator.alignment import (
     AlignmentInvariantError,
     SectionAlignmentSlice,
@@ -28,7 +28,9 @@ from retranslator.constants import (
     DRAFT_PRECEDING_PARAGRAPHS,
     EDITOR_INPUT_BUDGET_TOKENS,
     MAX_STRUCTURAL_ATTEMPTS,
+    REPAIR_MODEL_INPUT_BUDGET_TOKENS,
 )
+from retranslator.continuity import AdvisoryConflictItem, AdvisoryReviewItem
 from retranslator.contracts import AlignmentOut, MemoryOut
 from retranslator.memory import (
     SectionMemorySlice,
@@ -454,6 +456,232 @@ def _write_draft_checkpoint(
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _PostMemoryResult:
+    target_paragraphs: tuple[str, ...]
+    alignment: AlignmentOut
+    memory: MemoryOut
+    advisory_reviews: tuple[AdvisoryReviewItem, ...]
+    advisory_conflicts: tuple[AdvisoryConflictItem, ...]
+
+
+def _prompt_evidence_keys(
+    chapter_context: context.ChapterContext | None,
+) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
+    if chapter_context is None:
+        return (), ()
+    term_keys: list[str] = []
+    for entry in chapter_context.glossary_entries:
+        term_keys.append(entry.source)
+        if entry.canonical_source is not None:
+            term_keys.append(entry.canonical_source)
+    dialogue_pairs = tuple(
+        (entry.speaker, entry.addressee) for entry in chapter_context.earlier_dialogue
+    )
+    return tuple(term_keys), dialogue_pairs
+
+
+def _run_post_memory_continuity_and_repair(
+    *,
+    paths: store.WorkspacePaths,
+    log_context: _ChapterLogContext,
+    client: OmpClient,
+    cheap_model: str,
+    editor_model: str,
+    chapter_num: int,
+    target_lang: str,
+    source_paragraphs: Sequence[SourceParagraph],
+    target_paragraphs: Sequence[str],
+    alignment: AlignmentOut,
+    memory: MemoryOut,
+    chapter_context: context.ChapterContext | None,
+    existing_terms: Sequence[tuple[str, str, str]],
+    existing_aliases: Sequence[tuple[str, str]],
+    memory_input_budget: int,
+    alignment_input_budget: int,
+    repair_input_budget: int,
+    on_memory_fallback: Callable[[OverflowFallbackResult[MemoryOut]], None],
+) -> _PostMemoryResult:
+    stage = "continuity"
+    try:
+        prompt_term_keys, prompt_dialogue_pairs = _prompt_evidence_keys(chapter_context)
+        with closing(store.open_readonly(paths.db_path)) as conn:
+            evidence = continuity.load_eligible_evidence(
+                conn,
+                chapter_num=chapter_num,
+                overrides_path=paths.overrides_path,
+                prompt_term_keys=prompt_term_keys,
+                prompt_dialogue_pairs=prompt_dialogue_pairs,
+            )
+        log_context.log(
+            stage="continuity",
+            outcome="started",
+            message=(
+                f"chapter {chapter_num}: running continuity and objective surface checks "
+                f"before final commit"
+            ),
+        )
+        checks = continuity.run_continuity_and_surface_checks(
+            client=client,
+            model_selector=cheap_model,
+            chapter_num=chapter_num,
+            target_lang=target_lang,
+            source_paragraphs=source_paragraphs,
+            target_paragraphs=target_paragraphs,
+            alignment=alignment,
+            memory=memory,
+            evidence=evidence,
+        )
+        log_context.log(
+            stage="continuity",
+            outcome="checked",
+            message=(
+                f"chapter {chapter_num}: continuity checks completed "
+                f"({len(checks.confirmed_defects)} confirmed defect(s), "
+                f"{len(checks.raw_findings)} raw finding(s), "
+                f"{len(checks.candidate_stem_links)} candidate stem link(s))"
+            ),
+            raw_finding_count=len(checks.raw_findings),
+            focused_review_decision_count=len(checks.focused_review_decisions),
+            confirmed_defect_count=len(checks.confirmed_defects),
+            candidate_stem_link_count=len(checks.candidate_stem_links),
+        )
+        if checks.raw_findings:
+            log_context.log(
+                stage="focused_review",
+                outcome="reviewed",
+                message=(
+                    f"chapter {chapter_num}: focused source review returned "
+                    f"{len(checks.focused_review_decisions)} decision(s) for "
+                    f"{len(checks.raw_findings)} finding(s)"
+                ),
+                finding_count=len(checks.raw_findings),
+                decision_count=len(checks.focused_review_decisions),
+            )
+        else:
+            log_context.log(
+                stage="focused_review",
+                outcome="skipped",
+                reason="no_conflicting_findings",
+                message=(
+                    f"chapter {chapter_num}: focused source review skipped because no "
+                    f"conflicting findings were detected"
+                ),
+            )
+        current_targets = list(target_paragraphs)
+        current_alignment = alignment
+        current_memory = memory
+        advisory_reviews = list(checks.advisory_reviews)
+        advisory_conflicts = list(checks.advisory_conflicts)
+        if checks.confirmed_defects:
+            stage = "repair"
+            log_context.log(
+                stage="repair",
+                outcome="started",
+                message=(
+                    f"chapter {chapter_num}: running alignment-gated targeted repair for "
+                    f"{len(checks.confirmed_defects)} confirmed defect(s)"
+                ),
+                confirmed_defect_count=len(checks.confirmed_defects),
+            )
+            repair_outcome = repair.run_targeted_repair(
+                client=client,
+                editor_model=editor_model,
+                cheap_model=cheap_model,
+                chapter_num=chapter_num,
+                target_lang=target_lang,
+                source_paragraphs=source_paragraphs,
+                target_paragraphs=target_paragraphs,
+                alignment=alignment,
+                confirmed_defects=checks.confirmed_defects,
+                memory=memory,
+                evidence=evidence,
+                repair_input_budget=repair_input_budget,
+                alignment_input_budget=alignment_input_budget,
+            )
+            current_targets = list(repair_outcome.target_paragraphs)
+            current_alignment = repair_outcome.alignment
+            advisory_reviews.extend(repair_outcome.advisory_reviews)
+            advisory_conflicts.extend(repair_outcome.advisory_conflicts)
+            log_context.log(
+                stage="repair",
+                outcome="completed",
+                message=(
+                    f"chapter {chapter_num}: targeted repair made "
+                    f"{repair_outcome.repair_calls_made} call(s), accepted "
+                    f"{repair_outcome.accepted_replacements} replacement(s), "
+                    f"{len(repair_outcome.advisory_reviews)} advisory item(s)"
+                ),
+                repair_calls_made=repair_outcome.repair_calls_made,
+                accepted_replacements=repair_outcome.accepted_replacements,
+                advisory_review_count=len(repair_outcome.advisory_reviews),
+                advisory_conflict_count=len(repair_outcome.advisory_conflicts),
+                needs_memory_refresh=repair_outcome.needs_memory_refresh,
+            )
+            if repair_outcome.needs_memory_refresh:
+                stage = "memory"
+                log_context.log(
+                    stage="memory",
+                    outcome="refresh_started",
+                    message=(
+                        f"chapter {chapter_num}: refreshing chapter memory after accepted "
+                        f"repair replacement(s)"
+                    ),
+                    accepted_replacements=repair_outcome.accepted_replacements,
+                )
+                # Repairs may change the paragraph count, so stale section slices no
+                # longer partition the target prose. Refresh at chapter scope.
+                current_memory = extract_chapter_memory(
+                    client=client,
+                    model_selector=cheap_model,
+                    chapter_num=chapter_num,
+                    target_lang=target_lang,
+                    source_paragraphs=source_paragraphs,
+                    target_paragraphs=current_targets,
+                    existing_terms=existing_terms,
+                    existing_aliases=existing_aliases,
+                    section_slices=None,
+                    input_budget=memory_input_budget,
+                    on_overflow_fallback=on_memory_fallback,
+                )
+                log_context.log(
+                    stage="memory",
+                    outcome="refreshed",
+                    message=(
+                        f"chapter {chapter_num}: refreshed chapter memory from "
+                        f"{len(current_targets)} repaired target paragraph(s)"
+                    ),
+                    paragraph_count=len(current_targets),
+                )
+        else:
+            log_context.log(
+                stage="repair",
+                outcome="skipped",
+                reason="no_confirmed_defects",
+                message=(
+                    f"chapter {chapter_num}: targeted repair skipped because no defects "
+                    f"were confirmed"
+                ),
+            )
+        return _PostMemoryResult(
+            target_paragraphs=tuple(current_targets),
+            alignment=current_alignment,
+            memory=current_memory,
+            advisory_reviews=tuple(advisory_reviews),
+            advisory_conflicts=tuple(advisory_conflicts),
+        )
+    except WorkerError as exc:
+        error_stage = exc.stage or stage
+        if error_stage in ("align", "alignment") and stage == "repair":
+            error_stage = "repair"
+        _halt_chapter(log_context, paths, stage=error_stage, exc=exc)
+        raise RunnerHaltError(
+            str(exc),
+            stage=error_stage,
+            log_path=exc.log_path,
+        ) from exc
+
+
 def _finalize_chapter_commit(
     conn: sqlite3.Connection,
     *,
@@ -465,6 +693,8 @@ def _finalize_chapter_commit(
     memory: MemoryOut,
     translated_heading: str | None = None,
     proofread_completed: bool = False,
+    advisory_reviews: Sequence[AdvisoryReviewItem] = (),
+    advisory_conflicts: Sequence[AdvisoryConflictItem] = (),
 ) -> tuple[CharRatioDiagnostic | None, int]:
     first_publication = conn.execute(
         "SELECT final_prose IS NULL FROM chapters WHERE chapter_num = ?",
@@ -493,6 +723,49 @@ def _finalize_chapter_commit(
         chapter_num=chapter_num,
         memory=memory,
     )
+    for review_item in advisory_reviews:
+        conn.execute(
+            "INSERT INTO review_queue (chapter_num, para_seq, issue_type, severity, "
+            "source_stage, reason, status) "
+            "VALUES (?, ?, ?, 'advisory', ?, ?, 'open')",
+            (
+                chapter_num,
+                review_item.para_seq,
+                review_item.issue_type,
+                review_item.source_stage,
+                review_item.reason,
+            ),
+        )
+    existing_conflicts = {
+        (str(source_term), str(expected_target), str(observed_target))
+        for source_term, expected_target, observed_target in conn.execute(
+            "SELECT source_term, expected_target, observed_target FROM glossary_conflicts "
+            "WHERE chapter_num = ?",
+            (chapter_num,),
+        )
+    }
+    for conflict in advisory_conflicts:
+        conflict_key = (
+            conflict.source_term,
+            conflict.expected_target,
+            conflict.observed_target,
+        )
+        if conflict_key in existing_conflicts:
+            continue
+        existing_conflicts.add(conflict_key)
+        conn.execute(
+            "INSERT INTO glossary_conflicts (chapter_num, entity_id, source_term, "
+            "expected_target, observed_target, reason, status) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'open')",
+            (
+                chapter_num,
+                conflict.entity_id,
+                conflict.source_term,
+                conflict.expected_target,
+                conflict.observed_target,
+                conflict.reason,
+            ),
+        )
     if diagnostic is not None:
         conn.execute(
             "INSERT INTO review_queue (chapter_num, para_seq, issue_type, severity, "
@@ -531,6 +804,7 @@ def translate_chapter(
     output_budget: int | None = None,
     alignment_input_budget: int = CHEAP_MODEL_INPUT_BUDGET_TOKENS,
     memory_input_budget: int = CHEAP_MODEL_INPUT_BUDGET_TOKENS,
+    repair_input_budget: int = REPAIR_MODEL_INPUT_BUDGET_TOKENS,
 ) -> ChapterRunResult:
     if output_budget is not None and output_budget <= 0:
         raise ValueError("output_budget must be greater than zero")
@@ -538,6 +812,8 @@ def translate_chapter(
         raise ValueError("editor_input_budget must be greater than zero")
     if memory_input_budget <= 0:
         raise ValueError("memory_input_budget must be greater than zero")
+    if repair_input_budget <= 0:
+        raise ValueError("repair_input_budget must be greater than zero")
     editor_model = editor_model or translation_model
     try:
         overlays = glossary.load_user_overlays(paths)
@@ -836,6 +1112,30 @@ def translate_chapter(
         prose_json = json.dumps(assembled, ensure_ascii=False)
         alignment_json = alignment.model_dump_json()
         if no_review:
+            assert extracted_memory is not None
+            post_repair = _run_post_memory_continuity_and_repair(
+                paths=paths,
+                log_context=log_context,
+                client=client,
+                cheap_model=cheap_model,
+                editor_model=editor_model,
+                chapter_num=chapter_num,
+                target_lang=target_lang,
+                source_paragraphs=source,
+                target_paragraphs=assembled,
+                alignment=alignment,
+                memory=extracted_memory,
+                chapter_context=chapter_context,
+                existing_terms=existing_terms,
+                existing_aliases=existing_aliases,
+                memory_input_budget=memory_input_budget,
+                alignment_input_budget=alignment_input_budget,
+                repair_input_budget=repair_input_budget,
+                on_memory_fallback=log_memory_fallback,
+            )
+            final_paragraphs = list(post_repair.target_paragraphs)
+            final_prose_json = json.dumps(final_paragraphs, ensure_ascii=False)
+            final_alignment_json = post_repair.alignment.model_dump_json()
             with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
                 _write_draft_checkpoint(
                     conn,
@@ -846,25 +1146,26 @@ def translate_chapter(
                     translation_model=translation_model,
                     live_sections=live_sections,
                 )
-                assert extracted_memory is not None
                 diagnostic, content_version = _finalize_chapter_commit(
                     conn,
                     chapter_num=chapter_num,
                     source_texts=[paragraph.text for paragraph in source],
-                    target_texts=assembled,
-                    prose_json=prose_json,
-                    alignment_json=alignment_json,
-                    memory=extracted_memory,
+                    target_texts=final_paragraphs,
+                    prose_json=final_prose_json,
+                    alignment_json=final_alignment_json,
+                    memory=post_repair.memory,
+                    advisory_reviews=post_repair.advisory_reviews,
+                    advisory_conflicts=post_repair.advisory_conflicts,
                 )
             log_context.log(
                 stage="commit",
                 outcome="committed",
                 message=(
-                    f"chapter {chapter_num}: committed draft ({len(assembled)} paragraph(s), "
-                    f"content_version={content_version})"
+                    f"chapter {chapter_num}: committed draft ({len(final_paragraphs)} "
+                    f"paragraph(s), content_version={content_version})"
                 ),
                 section_count=len(live_sections),
-                paragraph_count=len(assembled),
+                paragraph_count=len(final_paragraphs),
                 content_version=content_version,
             )
             published = _publish_chapter(
@@ -873,7 +1174,9 @@ def translate_chapter(
                 target_lang=target_lang,
                 content_version=content_version,
             )
-            return ChapterRunResult(chapter_num, heading, len(assembled), published, diagnostic)
+            return ChapterRunResult(
+                chapter_num, heading, len(final_paragraphs), published, diagnostic
+            )
         with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
             _write_draft_checkpoint(
                 conn,
@@ -1146,19 +1449,42 @@ def translate_chapter(
         ) from exc
     assert revised_alignment is not None
     assert extracted_memory is not None
-    revised_prose_json = json.dumps(assembled_revised, ensure_ascii=False)
-    revised_alignment_json = revised_alignment.model_dump_json()
+    post_repair = _run_post_memory_continuity_and_repair(
+        paths=paths,
+        log_context=log_context,
+        client=client,
+        cheap_model=cheap_model,
+        editor_model=editor_model,
+        chapter_num=chapter_num,
+        target_lang=target_lang,
+        source_paragraphs=source,
+        target_paragraphs=assembled_revised,
+        alignment=revised_alignment,
+        memory=extracted_memory,
+        chapter_context=chapter_context,
+        existing_terms=existing_terms,
+        existing_aliases=existing_aliases,
+        memory_input_budget=memory_input_budget,
+        alignment_input_budget=alignment_input_budget,
+        repair_input_budget=repair_input_budget,
+        on_memory_fallback=log_memory_fallback,
+    )
+    final_paragraphs = list(post_repair.target_paragraphs)
+    revised_prose_json = json.dumps(final_paragraphs, ensure_ascii=False)
+    revised_alignment_json = post_repair.alignment.model_dump_json()
     with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
         diagnostic, content_version = _finalize_chapter_commit(
             conn,
             chapter_num=chapter_num,
             source_texts=[paragraph.text for paragraph in source],
-            target_texts=assembled_revised,
+            target_texts=final_paragraphs,
             prose_json=revised_prose_json,
             alignment_json=revised_alignment_json,
-            memory=extracted_memory,
+            memory=post_repair.memory,
             translated_heading=revised_heading,
             proofread_completed=True,
+            advisory_reviews=post_repair.advisory_reviews,
+            advisory_conflicts=post_repair.advisory_conflicts,
         )
         for edit_section in edit_sections:
             source_units = estimate_paragraphs_units(edit_section.part)
@@ -1180,10 +1506,10 @@ def translate_chapter(
         outcome="committed",
         message=(
             f"chapter {chapter_num}: committed proofread revision "
-            f"({len(assembled_revised)} paragraph(s), content_version={content_version})"
+            f"({len(final_paragraphs)} paragraph(s), content_version={content_version})"
         ),
         section_count=len(edit_sections),
-        paragraph_count=len(assembled_revised),
+        paragraph_count=len(final_paragraphs),
         content_version=content_version,
     )
     published = _publish_chapter(
@@ -1193,7 +1519,7 @@ def translate_chapter(
         content_version=content_version,
     )
     return ChapterRunResult(
-        chapter_num, revised_heading, len(assembled_revised), published, diagnostic
+        chapter_num, revised_heading, len(final_paragraphs), published, diagnostic
     )
 
 
@@ -1213,6 +1539,7 @@ def run_translation(
     input_budget: int | None = None,
     output_budget: int | None = None,
     editor_input_budget: int | None = None,
+    repair_input_budget: int = REPAIR_MODEL_INPUT_BUDGET_TOKENS,
 ) -> RunSummary:
     if input_budget is not None and input_budget <= 0:
         raise ValueError("input_budget must be greater than zero")
@@ -1220,6 +1547,8 @@ def run_translation(
         raise ValueError("output_budget must be greater than zero")
     if editor_input_budget is not None and editor_input_budget <= 0:
         raise ValueError("editor_input_budget must be greater than zero")
+    if repair_input_budget <= 0:
+        raise ValueError("repair_input_budget must be greater than zero")
     paths = store.WorkspacePaths.for_book(book_path)
     try:
         glossary.load_user_overlays(paths)
@@ -1345,6 +1674,7 @@ def run_translation(
                     edit_sectioner=edit_sectioner,
                     output_budget=output_budget,
                     editor_input_budget=editor_input_budget,
+                    repair_input_budget=repair_input_budget,
                 )
             )
     with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):

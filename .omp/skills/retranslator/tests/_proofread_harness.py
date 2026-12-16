@@ -138,10 +138,14 @@ class FakeWorker:
         self.proofread_models = []
         self.alignment_models = []
         self.memory_models = []
+        self.focused_review_models = []
+        self.repair_models = []
         self.draft_roots = []
         self.proofread_roots = []
         self.alignment_roots = []
         self.memory_roots = []
+        self.focused_review_roots = []
+        self.repair_roots = []
 
     def _before_call(self, argv):
         pass
@@ -160,6 +164,12 @@ class FakeWorker:
         elif kind == "proofread":
             self.proofread_models.append(model_selector)
             self.proofread_roots.append(root)
+        elif kind == "focused_review":
+            self.focused_review_models.append(model_selector)
+            self.focused_review_roots.append(root)
+        elif kind == "repair":
+            self.repair_models.append(model_selector)
+            self.repair_roots.append(root)
         else:
             self.draft_models.append(model_selector)
             self.draft_roots.append(root)
@@ -171,7 +181,14 @@ class FakeWorker:
         provider, _, model_part = model_selector.partition("/")
         model_name = model_part.split(":", 1)[0]
         if "--output-schema" in argv:
-            kind = "memory" if root.tag == "memory_request" else "alignment"
+            if root.tag == "memory_request":
+                kind = "memory"
+            elif root.tag == "focused_review_request":
+                kind = "focused_review"
+            elif root.tag == "repair_request":
+                kind = "repair"
+            else:
+                kind = "alignment"
         elif root.tag == "proofreading_request":
             kind = "proofread"
         else:
@@ -198,6 +215,17 @@ class FakeWorker:
 
     def _memory_data(self, root):
         raise NotImplementedError
+
+    def _focused_review_data(self, root):
+        return {"decisions": []}
+
+    def _repair_data(self, root):
+        return {
+            "action": "KEEP",
+            "reason": "Already correct",
+            "replacement_paragraphs": [],
+            "alters_memory": False,
+        }
 
     def _proofread_action(self, root):
         raise NotImplementedError
@@ -230,6 +258,24 @@ class FakeWorker:
             return stream(
                 "",
                 data=self._memory_data(root),
+                wrong_identity=wrong,
+                provider=provider,
+                model=model_name,
+                output_tokens=self.output_tokens,
+            )
+        if kind == "focused_review":
+            return stream(
+                "",
+                data=self._focused_review_data(root),
+                wrong_identity=wrong,
+                provider=provider,
+                model=model_name,
+                output_tokens=self.output_tokens,
+            )
+        if kind == "repair":
+            return stream(
+                "",
+                data=self._repair_data(root),
                 wrong_identity=wrong,
                 provider=provider,
                 model=model_name,
