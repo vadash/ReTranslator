@@ -1,3 +1,6 @@
+# Encoding plausibility margin (provisional calibration).
+ENCODING_TIE_MARGIN = 1.0
+
 # Role working token budgets (provisional calibration).
 DEFAULT_INPUT_BUDGET_TOKENS = 16_000
 DEFAULT_OUTPUT_BUDGET_TOKENS = 16_000
