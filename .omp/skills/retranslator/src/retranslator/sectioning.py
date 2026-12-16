@@ -96,7 +96,11 @@ def _in_ranges(code_point: int, ranges: tuple[tuple[int, int], ...]) -> bool:
 
 
 def _char_weight(
-    char: str, *, cjk: float, cyrillic: float, latin: float,
+    char: str,
+    *,
+    cjk: float,
+    cyrillic: float,
+    latin: float,
 ) -> float:
     code_point = ord(char)
     if _in_ranges(code_point, _CJK_RANGES):
@@ -107,12 +111,13 @@ def _char_weight(
 
 
 def _weighted_char_sum(
-    text: str, *, cjk: float, cyrillic: float, latin: float,
+    text: str,
+    *,
+    cjk: float,
+    cyrillic: float,
+    latin: float,
 ) -> float:
-    return math.fsum(
-        _char_weight(char, cjk=cjk, cyrillic=cyrillic, latin=latin)
-        for char in text
-    )
+    return math.fsum(_char_weight(char, cjk=cjk, cyrillic=cyrillic, latin=latin) for char in text)
 
 
 def estimate_source_units(text: str) -> float:
@@ -129,7 +134,9 @@ def estimate_paragraphs_units(paragraphs: Sequence[SourceParagraph]) -> float:
 
 
 def estimate_tokens(
-    text: str, *, framing_overhead: int = PROMPT_FRAMING_OVERHEAD_TOKENS,
+    text: str,
+    *,
+    framing_overhead: int = PROMPT_FRAMING_OVERHEAD_TOKENS,
 ) -> int:
     if framing_overhead < 0:
         raise ValueError("framing_overhead must not be negative")
@@ -143,8 +150,11 @@ def estimate_tokens(
 
 
 def run_with_section_overflow_fallback[T, S](
-    chapter_payload_text: str, run_chapter: Callable[[], T], sections: Sequence[S],
-    run_section: Callable[[S], T], merge: Callable[[Sequence[T]], T],
+    chapter_payload_text: str,
+    run_chapter: Callable[[], T],
+    sections: Sequence[S],
+    run_section: Callable[[S], T],
+    merge: Callable[[Sequence[T]], T],
     input_budget: int = CHEAP_MODEL_INPUT_BUDGET_TOKENS,
 ) -> OverflowFallbackResult[T]:
     if input_budget <= 0:
@@ -163,15 +173,20 @@ def run_with_section_overflow_fallback[T, S](
             fallback_reason = "truncation"
         else:
             return OverflowFallbackResult(
-                data=data, used_fallback=False, fallback_reason=None,
-                section_count=max(1, section_count), estimated_input_tokens=estimated_tokens,
+                data=data,
+                used_fallback=False,
+                fallback_reason=None,
+                section_count=max(1, section_count),
+                estimated_input_tokens=estimated_tokens,
             )
     merged = merge([run_section(section) for section in sections])
     return OverflowFallbackResult(
-        data=merged, used_fallback=True, fallback_reason=fallback_reason,
-        section_count=section_count, estimated_input_tokens=estimated_tokens,
+        data=merged,
+        used_fallback=True,
+        fallback_reason=fallback_reason,
+        section_count=section_count,
+        estimated_input_tokens=estimated_tokens,
     )
-
 
 
 def _snap_boundary(
@@ -203,7 +218,11 @@ def _snap_boundary(
 
 
 def _nearest_boundary(
-    weights: Sequence[float], target: float, *, lower: int, upper: int,
+    weights: Sequence[float],
+    target: float,
+    *,
+    lower: int,
+    upper: int,
 ) -> int:
     prefix = [0.0]
     for weight in weights[:upper]:
@@ -250,7 +269,7 @@ def plan_sections(
         boundaries.append(boundary)
         previous = boundary
     cuts = [0, *boundaries, count]
-    return [items[cuts[index]:cuts[index + 1]] for index in range(len(cuts) - 1)]
+    return [items[cuts[index] : cuts[index + 1]] for index in range(len(cuts) - 1)]
 
 
 def split_section_in_half(
@@ -278,7 +297,8 @@ def compute_section_cap(
     if default_cap <= 0:
         raise ValueError("default_cap must be greater than zero")
     valid = [
-        sample for sample in samples
+        sample
+        for sample in samples
         if sample.source_units > 0 and sample.reported_output_tokens > 0
     ]
     if len(valid) < min_samples:
@@ -288,6 +308,4 @@ def compute_section_cap(
     )
     raw_cap = math.floor(safety_factor * output_budget / median_ratio)
     cap_units = min(default_cap, max(1, raw_cap))
-    return CalibrationDecision(
-        cap_units, len(valid), float(median_ratio), cap_units < default_cap
-    )
+    return CalibrationDecision(cap_units, len(valid), float(median_ratio), cap_units < default_cap)

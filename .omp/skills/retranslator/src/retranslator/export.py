@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import tempfile
 import unicodedata
 from collections.abc import Sequence
@@ -209,21 +210,16 @@ def load_glossary_overrides(overrides_path: Path) -> list[GlossaryRow]:
         entity_type = cells[2].strip() if len(cells) >= 3 else ""
         notes = cells[3].strip() if len(cells) == 4 else ""
         if not source:
-            raise OverridesValidationError(
-                path, line_num, "source column must not be empty"
-            )
+            raise OverridesValidationError(path, line_num, "source column must not be empty")
         if not target:
-            raise OverridesValidationError(
-                path, line_num, "target column must not be empty"
-            )
+            raise OverridesValidationError(path, line_num, "target column must not be empty")
         if not entity_type:
             entity_type = "other"
         if entity_type not in ENTITY_TYPES:
             raise OverridesValidationError(
                 path,
                 line_num,
-                f"unknown entity type {entity_type!r}; "
-                f"expected one of {', '.join(ENTITY_TYPES)}",
+                f"unknown entity type {entity_type!r}; expected one of {', '.join(ENTITY_TYPES)}",
             )
         row = GlossaryRow(source, target, entity_type, notes)
         key = _normalize_source_key(source)
@@ -247,20 +243,18 @@ def load_glossary_overrides(overrides_path: Path) -> list[GlossaryRow]:
     return rows
 
 
-def _connect_and_check(paths: store.WorkspacePaths):
+def _connect_and_check(paths: store.WorkspacePaths) -> None:
     if not paths.db_path.is_file():
-        raise FileNotFoundError(
-            f"Prepared workspace database not found: {paths.db_path}"
-        )
+        raise FileNotFoundError(f"Prepared workspace database not found: {paths.db_path}")
 
 
 def _read_effective_glossary(
-    conn, overrides: Sequence[GlossaryRow]
+    conn: sqlite3.Connection, overrides: Sequence[GlossaryRow]
 ) -> list[GlossaryRow]:
+
     entries: dict[str, GlossaryRow] = {}
     for source, target, entity_type, notes in conn.execute(
-        "SELECT source, target, type, COALESCE(notes, '') "
-        "FROM glossary ORDER BY entity_id"
+        "SELECT source, target, type, COALESCE(notes, '') FROM glossary ORDER BY entity_id"
     ):
         key = _normalize_source_key(source)
         entries.setdefault(key, GlossaryRow(source, target, entity_type, notes or ""))
@@ -271,9 +265,7 @@ def _read_effective_glossary(
         "ORDER BY ga.alias_id"
     ):
         key = _normalize_source_key(source)
-        entries.setdefault(
-            key, GlossaryRow(source, target, entity_type or "other", "")
-        )
+        entries.setdefault(key, GlossaryRow(source, target, entity_type or "other", ""))
     for row in overrides:
         entries[_normalize_source_key(row.source)] = row
     return sorted(
@@ -429,9 +421,7 @@ def export_book(book_path: Path | str) -> ExportResult:
         closing(store.open_readonly(paths.db_path)) as conn,
         store.read_transaction(conn),
     ):
-        meta = conn.execute(
-            "SELECT target_lang FROM book_meta WHERE id = 1"
-        ).fetchone()
+        meta = conn.execute("SELECT target_lang FROM book_meta WHERE id = 1").fetchone()
         if meta is None:
             raise ValueError("Book metadata row is missing; book is not prepared")
         target_lang = meta[0] or "ru"

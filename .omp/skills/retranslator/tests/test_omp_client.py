@@ -35,8 +35,11 @@ def assistant(*, stop="stop", text="Текст.", provider="opencode-go", model=
     return {
         "type": "message_end",
         "message": {
-            "role": "assistant", "provider": provider, "model": model,
-            "stopReason": stop, "usage": {"output": 17},
+            "role": "assistant",
+            "provider": provider,
+            "model": model,
+            "stopReason": stop,
+            "usage": {"output": 17},
             "content": [{"type": "text", "text": text}],
         },
     }
@@ -45,8 +48,12 @@ def assistant(*, stop="stop", text="Текст.", provider="opencode-go", model=
 def yielded(**changes):
     details = {"status": "success", "type": "result", "data": VALID_DATA, "schemaOverridden": False}
     details.update(changes)
-    return {"type": "tool_execution_end", "toolName": "yield", "isError": False,
-            "result": {"details": details}}
+    return {
+        "type": "tool_execution_end",
+        "toolName": "yield",
+        "isError": False,
+        "result": {"details": details},
+    }
 
 
 def ndjson(*events):
@@ -54,12 +61,18 @@ def ndjson(*events):
 
 
 def prose_stream(**changes):
-    return ndjson({"type": "agent_start"}, assistant(**changes), {"type": "agent_end", "isTerminal": True})
+    return ndjson(
+        {"type": "agent_start"}, assistant(**changes), {"type": "agent_end", "isTerminal": True}
+    )
 
 
 def structured_stream(*yields):
-    return ndjson({"type": "agent_start"}, assistant(stop="toolUse"), *yields,
-                  {"type": "agent_end", "isTerminal": True})
+    return ndjson(
+        {"type": "agent_start"},
+        assistant(stop="toolUse"),
+        *yields,
+        {"type": "agent_end", "isTerminal": True},
+    )
 
 
 def validate_prose(stdout, **changes):
@@ -69,8 +82,13 @@ def validate_prose(stdout, **changes):
 
 
 def validate_structured(stdout, **changes):
-    arguments = {"stdin": b"source", "stdout": stdout, "returncode": 0,
-                 "model_selector": SELECTOR, "schema_model": AlignmentOut}
+    arguments = {
+        "stdin": b"source",
+        "stdout": stdout,
+        "returncode": 0,
+        "model_selector": SELECTOR,
+        "schema_model": AlignmentOut,
+    }
     arguments.update(changes)
     return validate_structured_stream(**arguments)
 
@@ -82,38 +100,61 @@ def prompt_file(tmp_path):
 
 
 def test_prose_requires_independent_completion_not_only_exit_zero():
-    assert validate_prose(prose_stream()) == ProseResult(text="Текст.", output_tokens=17, attempts=1)
+    assert validate_prose(prose_stream()) == ProseResult(
+        text="Текст.", output_tokens=17, attempts=1
+    )
 
 
-@pytest.mark.parametrize("stop, error", [
-    ("length", WorkerTruncationError), ("error", WorkerStopError),
-    ("aborted", WorkerStopError), ("toolUse", WorkerStopError),
-])
+@pytest.mark.parametrize(
+    "stop, error",
+    [
+        ("length", WorkerTruncationError),
+        ("error", WorkerStopError),
+        ("aborted", WorkerStopError),
+        ("toolUse", WorkerStopError),
+    ],
+)
 def test_prose_rejects_incomplete_stop_reasons(stop, error):
     with pytest.raises(error):
         validate_prose(prose_stream(stop=stop))
 
 
-@pytest.mark.parametrize("stdout", [
-    b"", b"not json", b"{}", b"null", b"[]", b"\xff",
-    b'{"type":"agent_end","isTerminal":true,"isTerminal":true}',
-    b'{"type":"agent_end","isTerminal":true,"value":NaN}',
-    ndjson(assistant()),
-    ndjson(assistant(), {"type": "agent_end", "isTerminal": False}),
-    ndjson(assistant(), {"type": "agent_end", "isTerminal": True},
-           {"type": "agent_end", "isTerminal": True}),
-    ndjson({"type": "agent_end", "isTerminal": True}, assistant()),
-])
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        b"",
+        b"not json",
+        b"{}",
+        b"null",
+        b"[]",
+        b"\xff",
+        b'{"type":"agent_end","isTerminal":true,"isTerminal":true}',
+        b'{"type":"agent_end","isTerminal":true,"value":NaN}',
+        ndjson(assistant()),
+        ndjson(assistant(), {"type": "agent_end", "isTerminal": False}),
+        ndjson(
+            assistant(),
+            {"type": "agent_end", "isTerminal": True},
+            {"type": "agent_end", "isTerminal": True},
+        ),
+        ndjson({"type": "agent_end", "isTerminal": True}, assistant()),
+    ],
+)
 def test_rejects_malformed_or_nonterminal_streams(stdout):
     with pytest.raises(WorkerMalformedStreamError):
         validate_prose(stdout)
 
 
-@pytest.mark.parametrize("event", [
-    assistant(provider="wrong"), assistant(model="wrong"),
-    {"type": "retry_fallback_start"}, {"type": "retry_fallback_completed"},
-    {"type": "model_changed"},
-])
+@pytest.mark.parametrize(
+    "event",
+    [
+        assistant(provider="wrong"),
+        assistant(model="wrong"),
+        {"type": "retry_fallback_start"},
+        {"type": "retry_fallback_completed"},
+        {"type": "model_changed"},
+    ],
+)
 def test_rejects_any_identity_change_even_before_malformed_tail(event):
     with pytest.raises(WorkerIdentityError):
         validate_prose(ndjson(event) + b"\nmalformed")
@@ -121,8 +162,9 @@ def test_rejects_any_identity_change_even_before_malformed_tail(event):
 
 def test_rejects_earlier_truncated_assistant_even_when_final_text_complete():
     with pytest.raises(WorkerTruncationError):
-        validate_prose(ndjson(assistant(stop="length"), assistant(),
-                             {"type": "agent_end", "isTerminal": True}))
+        validate_prose(
+            ndjson(assistant(stop="length"), assistant(), {"type": "agent_end", "isTerminal": True})
+        )
 
 
 @pytest.mark.parametrize("stdin", [b"", b" \n", b"\xff"])
@@ -146,20 +188,55 @@ def test_structured_accepts_tool_use_and_ignores_assistant_prose():
     assert result.data.model_dump() == VALID_DATA
 
 
-@pytest.mark.parametrize("events", [
-    [], [yielded(status="aborted")], [yielded(schemaOverridden=True)],
-    [yielded(type=["alignments"])], [yielded(), yielded()],
-    [yielded(data={"alignments": [], "missing_source_quotes": [], "extra": 1})],
-    [yielded(data={"alignments": [{"source_seq": "1", "target_seqs": [1]}], "missing_source_quotes": []})],
-    [yielded(data={"alignments": [{"source_seq": 1, "target_seqs": []}], "missing_source_quotes": []})],
-    [yielded(data={"alignments": [{"source_seq": 0, "target_seqs": [1]}], "missing_source_quotes": []})],
-    [yielded(data={"alignments": [{"source_seq": 1, "target_seqs": [True]}], "missing_source_quotes": []})],
-    [yielded(), assistant()],
-])
+@pytest.mark.parametrize(
+    "events",
+    [
+        [],
+        [yielded(status="aborted")],
+        [yielded(schemaOverridden=True)],
+        [yielded(type=["alignments"])],
+        [yielded(), yielded()],
+        [yielded(data={"alignments": [], "missing_source_quotes": [], "extra": 1})],
+        [
+            yielded(
+                data={
+                    "alignments": [{"source_seq": "1", "target_seqs": [1]}],
+                    "missing_source_quotes": [],
+                }
+            )
+        ],
+        [
+            yielded(
+                data={
+                    "alignments": [{"source_seq": 1, "target_seqs": []}],
+                    "missing_source_quotes": [],
+                }
+            )
+        ],
+        [
+            yielded(
+                data={
+                    "alignments": [{"source_seq": 0, "target_seqs": [1]}],
+                    "missing_source_quotes": [],
+                }
+            )
+        ],
+        [
+            yielded(
+                data={
+                    "alignments": [{"source_seq": 1, "target_seqs": [True]}],
+                    "missing_source_quotes": [],
+                }
+            )
+        ],
+        [yielded(), assistant()],
+    ],
+)
 def test_structured_rejects_ambiguous_partial_or_invalid_yields(events):
     with pytest.raises(WorkerSchemaError):
-        validate_structured(ndjson(assistant(stop="toolUse"), *events,
-                                   {"type": "agent_end", "isTerminal": True}))
+        validate_structured(
+            ndjson(assistant(stop="toolUse"), *events, {"type": "agent_end", "isTerminal": True})
+        )
 
 
 def test_structured_rejects_failed_yield():
@@ -176,11 +253,14 @@ def test_structured_rejects_finalizer_without_data():
         validate_structured(structured_stream(event))
 
 
-@pytest.mark.parametrize("value", [
-    {"source_seq": True, "target_seqs": [1]},
-    {"source_seq": 1, "target_seqs": (1,)},
-    {"source_seq": 1, "target_seqs": [1], "extra": 2},
-])
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"source_seq": True, "target_seqs": [1]},
+        {"source_seq": 1, "target_seqs": (1,)},
+        {"source_seq": 1, "target_seqs": [1], "extra": 2},
+    ],
+)
 def test_alignment_row_is_strict_and_forbids_extra(value):
     with pytest.raises(ValidationError):
         AlignmentRow.model_validate(value)
@@ -206,15 +286,34 @@ def test_selector_effort_and_speed_do_not_change_identity():
 
 def test_argv_preserves_exact_selector_without_positional_prompt(tmp_path):
     argv = build_omp_argv(
-        omp_exe="omp", system_prompt_path=tmp_path / "system.md",
-        overlay_path=tmp_path / "overlay.yml", cwd=tmp_path,
+        omp_exe="omp",
+        system_prompt_path=tmp_path / "system.md",
+        overlay_path=tmp_path / "overlay.yml",
+        cwd=tmp_path,
         model_selector=SELECTOR,
     )
     assert argv == [
-        "omp", "-p", "--mode", "json", "--no-tools", "--no-session", "--no-rules",
-        "--no-context-files", "--no-skills", "--append-system-prompt", "",
-        "--system-prompt", str(tmp_path / "system.md"), "--config", str(tmp_path / "overlay.yml"),
-        "--cwd", str(tmp_path), "--max-time", "10m", "--model", SELECTOR,
+        "omp",
+        "-p",
+        "--mode",
+        "json",
+        "--no-tools",
+        "--no-session",
+        "--no-rules",
+        "--no-context-files",
+        "--no-skills",
+        "--append-system-prompt",
+        "",
+        "--system-prompt",
+        str(tmp_path / "system.md"),
+        "--config",
+        str(tmp_path / "overlay.yml"),
+        "--cwd",
+        str(tmp_path),
+        "--max-time",
+        "10m",
+        "--model",
+        SELECTOR,
     ]
 
 
@@ -225,8 +324,13 @@ def test_client_uses_empty_isolated_directory_and_utf8_stdin(tmp_path):
         directory = Path(argv[argv.index("--cwd") + 1])
         directories.append(directory)
         assert directory.is_dir() and list(directory.iterdir()) == []
-        assert kwargs == {"input": "Источник".encode(), "stdout": subprocess.PIPE,
-                          "stderr": subprocess.PIPE, "shell": False, "timeout": 660}
+        assert kwargs == {
+            "input": "Источник".encode(),
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "shell": False,
+            "timeout": 660,
+        }
         assert Path(argv[argv.index("--system-prompt") + 1]).is_file()
         overlay = Path(argv[argv.index("--config") + 1]).read_text(encoding="utf-8")
         assert 'enabled: "off"' in overlay
@@ -235,8 +339,14 @@ def test_client_uses_empty_isolated_directory_and_utf8_stdin(tmp_path):
 
     with OmpClient(subprocess_runner=runner) as client:
         for _ in range(2):
-            assert client.call_prose(model_selector=SELECTOR, system_prompt_path=prompt_file(tmp_path),
-                                     user_prompt="Источник").text == "Текст."
+            assert (
+                client.call_prose(
+                    model_selector=SELECTOR,
+                    system_prompt_path=prompt_file(tmp_path),
+                    user_prompt="Источник",
+                ).text
+                == "Текст."
+            )
     assert directories[0] != directories[1]
     assert all(not path.exists() for path in directories)
 
@@ -248,14 +358,20 @@ def test_structured_schema_retry_uses_single_object_instruction_and_cached_schem
         inputs.append(kwargs["input"])
         schemas.append(Path(argv[argv.index("--output-schema") + 1]))
         return subprocess.CompletedProcess(
-            argv, 0, structured_stream(yielded(type=["alignments"])) if len(inputs) == 1
-            else structured_stream(yielded()), b"",
+            argv,
+            0,
+            structured_stream(yielded(type=["alignments"]))
+            if len(inputs) == 1
+            else structured_stream(yielded()),
+            b"",
         )
 
     with OmpClient(subprocess_runner=runner, logs_dir=tmp_path / "logs") as client:
         result = client.call_structured(
-            model_selector=SELECTOR, system_prompt_path=prompt_file(tmp_path),
-            user_prompt="Source", schema_model=AlignmentOut,
+            model_selector=SELECTOR,
+            system_prompt_path=prompt_file(tmp_path),
+            user_prompt="Source",
+            schema_model=AlignmentOut,
         )
         assert schemas[0] == schemas[1] and schemas[0].is_file()
     assert result.attempts == 2 and result.data.model_dump() == VALID_DATA
@@ -264,14 +380,19 @@ def test_structured_schema_retry_uses_single_object_instruction_and_cached_schem
     assert len(list((tmp_path / "logs").glob("worker-*.log"))) == 1
 
 
-@pytest.mark.parametrize("stdout, error, expected_attempts", [
-    (structured_stream(yielded(type=["alignments"])), WorkerSchemaError, 3),
-    (prose_stream(provider="wrong"), WorkerIdentityError, 1),
-    (prose_stream(stop="length"), WorkerTruncationError, 1),
-    (b"malformed", WorkerMalformedStreamError, 1),
-    (prose_stream(stop="error"), WorkerStopError, 1),
-])
-def test_failed_attempts_logged_and_only_schema_errors_retried(tmp_path, stdout, error, expected_attempts):
+@pytest.mark.parametrize(
+    "stdout, error, expected_attempts",
+    [
+        (structured_stream(yielded(type=["alignments"])), WorkerSchemaError, 3),
+        (prose_stream(provider="wrong"), WorkerIdentityError, 1),
+        (prose_stream(stop="length"), WorkerTruncationError, 1),
+        (b"malformed", WorkerMalformedStreamError, 1),
+        (prose_stream(stop="error"), WorkerStopError, 1),
+    ],
+)
+def test_failed_attempts_logged_and_only_schema_errors_retried(
+    tmp_path, stdout, error, expected_attempts
+):
     calls = []
 
     def runner(argv, **kwargs):
@@ -282,8 +403,12 @@ def test_failed_attempts_logged_and_only_schema_errors_retried(tmp_path, stdout,
         OmpClient(subprocess_runner=runner, logs_dir=tmp_path / "logs") as client,
         pytest.raises(error) as caught,
     ):
-        client.call_structured(model_selector=SELECTOR, system_prompt_path=prompt_file(tmp_path),
-                               user_prompt="Source", schema_model=AlignmentOut)
+        client.call_structured(
+            model_selector=SELECTOR,
+            system_prompt_path=prompt_file(tmp_path),
+            user_prompt="Source",
+            schema_model=AlignmentOut,
+        )
     assert len(calls) == expected_attempts
     assert caught.value.stage == "align" and caught.value.log_path.is_file()
     log = caught.value.log_path.read_bytes()
@@ -296,14 +421,17 @@ def test_timeout_retries_five_times_preserving_partial_output(tmp_path):
 
     def runner(argv, **kwargs):
         calls.append(argv)
-        raise subprocess.TimeoutExpired(argv, 660, output=b"partial stdout", stderr=b"partial stderr")
+        raise subprocess.TimeoutExpired(
+            argv, 660, output=b"partial stdout", stderr=b"partial stderr"
+        )
 
     with (
         OmpClient(subprocess_runner=runner, logs_dir=tmp_path / "logs") as client,
         pytest.raises(WorkerTransientError) as caught,
     ):
-        client.call_prose(model_selector=SELECTOR, system_prompt_path=prompt_file(tmp_path),
-                          user_prompt="Source")
+        client.call_prose(
+            model_selector=SELECTOR, system_prompt_path=prompt_file(tmp_path), user_prompt="Source"
+        )
     assert len(calls) == 5
     assert b"partial stdout" in caught.value.log_path.read_bytes()
 
@@ -319,8 +447,9 @@ def test_timeout_never_retries_observed_identity_change(tmp_path):
         OmpClient(subprocess_runner=runner, logs_dir=tmp_path / "logs") as client,
         pytest.raises(WorkerIdentityError) as caught,
     ):
-        client.call_prose(model_selector=SELECTOR, system_prompt_path=prompt_file(tmp_path),
-                          user_prompt="Source")
+        client.call_prose(
+            model_selector=SELECTOR, system_prompt_path=prompt_file(tmp_path), user_prompt="Source"
+        )
     assert len(calls) == 1 and caught.value.log_path.is_file()
 
 
@@ -334,8 +463,14 @@ def test_network_error_retries_then_returns_success(tmp_path):
         return subprocess.CompletedProcess(argv, 0, prose_stream(), b"")
 
     with OmpClient(subprocess_runner=runner) as client:
-        assert client.call_prose(model_selector=SELECTOR, system_prompt_path=prompt_file(tmp_path),
-                                 user_prompt="Source").attempts == 2
+        assert (
+            client.call_prose(
+                model_selector=SELECTOR,
+                system_prompt_path=prompt_file(tmp_path),
+                user_prompt="Source",
+            ).attempts
+            == 2
+        )
 
 
 def test_invocation_failure_is_not_retried(tmp_path):
@@ -349,8 +484,9 @@ def test_invocation_failure_is_not_retried(tmp_path):
         OmpClient(subprocess_runner=runner, logs_dir=tmp_path / "logs") as client,
         pytest.raises(WorkerInvocationError) as caught,
     ):
-        client.call_prose(model_selector=SELECTOR, system_prompt_path=prompt_file(tmp_path),
-                          user_prompt="Source")
+        client.call_prose(
+            model_selector=SELECTOR, system_prompt_path=prompt_file(tmp_path), user_prompt="Source"
+        )
     assert len(calls) == 1 and caught.value.log_path.is_file()
 
 
@@ -361,8 +497,12 @@ def test_identity_mismatch_preempts_invalid_utf8_tail():
 
 def test_well_formed_transient_error_event_is_retryable():
     with pytest.raises(WorkerTransientError):
-        validate_prose(ndjson({"type": "error", "error": {"message": "HTTP 503"}},
-                             {"type": "agent_end", "isTerminal": True}))
+        validate_prose(
+            ndjson(
+                {"type": "error", "error": {"message": "HTTP 503"}},
+                {"type": "agent_end", "isTerminal": True},
+            )
+        )
 
 
 def test_schema_attempt_limit_includes_prior_transient_attempts(tmp_path):
@@ -372,20 +512,35 @@ def test_schema_attempt_limit_includes_prior_transient_attempts(tmp_path):
         calls.append(argv)
         if len(calls) == 1:
             return subprocess.CompletedProcess(argv, 1, b"", b"HTTP 503")
-        return subprocess.CompletedProcess(argv, 0, structured_stream(yielded(type=["alignments"])), b"")
+        return subprocess.CompletedProcess(
+            argv, 0, structured_stream(yielded(type=["alignments"])), b""
+        )
 
     with OmpClient(subprocess_runner=runner) as client, pytest.raises(WorkerSchemaError):
-        client.call_structured(model_selector=SELECTOR, system_prompt_path=prompt_file(tmp_path),
-                               user_prompt="Source", schema_model=AlignmentOut)
+        client.call_structured(
+            model_selector=SELECTOR,
+            system_prompt_path=prompt_file(tmp_path),
+            user_prompt="Source",
+            schema_model=AlignmentOut,
+        )
     assert len(calls) == 3
 
 
 def test_failed_log_retention_preserves_latest_twenty_and_unrelated_files(tmp_path):
     (tmp_path / "runner.log").write_text("runner", encoding="utf-8")
     (tmp_path / "notes.log").write_text("notes", encoding="utf-8")
-    saved = [save_failed_worker_log(tmp_path, stage="draft", attempt=index, returncode=1,
-                                   stdout=f"raw-{index}".encode(), stderr=b"\xff", error_reason="failure")
-             for index in range(23)]
+    saved = [
+        save_failed_worker_log(
+            tmp_path,
+            stage="draft",
+            attempt=index,
+            returncode=1,
+            stdout=f"raw-{index}".encode(),
+            stderr=b"\xff",
+            error_reason="failure",
+        )
+        for index in range(23)
+    ]
     assert set(tmp_path.glob("worker-*.log")) == set(saved[-20:])
     assert (tmp_path / "runner.log").read_text(encoding="utf-8") == "runner"
     assert (tmp_path / "notes.log").read_text(encoding="utf-8") == "notes"
@@ -405,14 +560,19 @@ def test_structured_exit_code_four_retries_as_schema_failure(tmp_path):
         inputs.append(kwargs["input"].decode("utf-8"))
         if len(calls) < 3:
             return subprocess.CompletedProcess(
-                argv, 4, structured_stream(yielded(status="aborted")), b"schema error",
+                argv,
+                4,
+                structured_stream(yielded(status="aborted")),
+                b"schema error",
             )
         return subprocess.CompletedProcess(argv, 0, structured_stream(yielded()), b"")
 
     with OmpClient(subprocess_runner=runner) as client:
         result = client.call_structured(
-            model_selector=SELECTOR, system_prompt_path=prompt_file(tmp_path),
-            user_prompt="Source", schema_model=AlignmentOut,
+            model_selector=SELECTOR,
+            system_prompt_path=prompt_file(tmp_path),
+            user_prompt="Source",
+            schema_model=AlignmentOut,
         )
     assert result.attempts == 3
     assert len(calls) == 3
@@ -420,12 +580,18 @@ def test_structured_exit_code_four_retries_as_schema_failure(tmp_path):
 
 
 def test_structured_accepts_single_final_yield_after_error_yield():
-    errored = {"type": "tool_execution_end", "toolName": "yield", "isError": True,
-               "result": {"details": {"status": "error"}}}
+    errored = {
+        "type": "tool_execution_end",
+        "toolName": "yield",
+        "isError": True,
+        "result": {"details": {"status": "error"}},
+    }
     stream = ndjson(
         {"type": "agent_start"},
-        assistant(stop="toolUse"), errored,
-        assistant(stop="toolUse"), yielded(),
+        assistant(stop="toolUse"),
+        errored,
+        assistant(stop="toolUse"),
+        yielded(),
         {"type": "agent_end", "isTerminal": True},
     )
     result = validate_structured(stream)
@@ -433,12 +599,18 @@ def test_structured_accepts_single_final_yield_after_error_yield():
 
 
 def test_structured_rejects_error_yield_superseding_valid_yield():
-    errored = {"type": "tool_execution_end", "toolName": "yield", "isError": True,
-               "result": {"details": {"status": "error"}}}
+    errored = {
+        "type": "tool_execution_end",
+        "toolName": "yield",
+        "isError": True,
+        "result": {"details": {"status": "error"}},
+    }
     stream = ndjson(
         {"type": "agent_start"},
-        assistant(stop="toolUse"), yielded(),
-        assistant(stop="toolUse"), errored,
+        assistant(stop="toolUse"),
+        yielded(),
+        assistant(stop="toolUse"),
+        errored,
         {"type": "agent_end", "isTerminal": True},
     )
     with pytest.raises(WorkerSchemaError):

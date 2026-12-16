@@ -1,6 +1,7 @@
 import json
 import logging
 import shutil
+import sqlite3
 import statistics
 from collections.abc import Callable, Sequence
 from contextlib import closing, nullcontext
@@ -82,8 +83,10 @@ class RunSummary:
     diagnostics_logged: int
 
     def format_summary(self) -> str:
-        lines = [f"Translated {self.chapters_translated} chapters: {self.book_path}",
-                 f"Advisory diagnostics: {self.diagnostics_logged}"]
+        lines = [
+            f"Translated {self.chapters_translated} chapters: {self.book_path}",
+            f"Advisory diagnostics: {self.diagnostics_logged}",
+        ]
         if self.published:
             lines.extend([f"Published: {self.txt_path}", f"Glossary: {self.glossary_path}"])
         else:
@@ -92,7 +95,8 @@ class RunSummary:
 
 
 def compute_char_ratio(
-    source_texts: Sequence[str], target_texts: Sequence[str],
+    source_texts: Sequence[str],
+    target_texts: Sequence[str],
 ) -> float | None:
     source_chars = sum(len("".join(text.split())) for text in source_texts)
     if source_chars == 0:
@@ -102,7 +106,10 @@ def compute_char_ratio(
 
 
 def evaluate_char_ratio_diagnostic(
-    conn, *, chapter_num: int, source_texts: Sequence[str],
+    conn: sqlite3.Connection,
+    *,
+    chapter_num: int,
+    source_texts: Sequence[str],
     target_texts: Sequence[str],
 ) -> CharRatioDiagnostic | None:
     current_ratio = compute_char_ratio(source_texts, target_texts)
@@ -116,9 +123,13 @@ def evaluate_char_ratio_diagnostic(
     ).fetchall()
     baseline: list[float] = []
     for other_num, final_prose in rows:
-        source = [text for (text,) in conn.execute(
-            "SELECT text FROM source_paragraphs WHERE chapter_num = ? ORDER BY seq",
-            (other_num,))]
+        source = [
+            text
+            for (text,) in conn.execute(
+                "SELECT text FROM source_paragraphs WHERE chapter_num = ? ORDER BY seq",
+                (other_num,),
+            )
+        ]
         ratio = compute_char_ratio(source, decode_prose_paragraphs(final_prose))
         if ratio is not None:
             baseline.append(ratio)
@@ -137,7 +148,7 @@ def evaluate_char_ratio_diagnostic(
     return CharRatioDiagnostic(current_ratio, median, relative, reason)
 
 
-def _load_source_paragraphs(conn, chapter_num: int) -> list[SourceParagraph]:
+def _load_source_paragraphs(conn: sqlite3.Connection, chapter_num: int) -> list[SourceParagraph]:
     return [
         SourceParagraph(seq, text, bool(scene))
         for seq, text, scene in conn.execute(
@@ -163,8 +174,13 @@ class _ChapterLogContext:
     active_range: str | None
 
     def log(
-        self, *, stage: str, outcome: str, message: str,
-        reason: str | None = None, attempt: int | None = None,
+        self,
+        *,
+        stage: str,
+        outcome: str,
+        message: str,
+        reason: str | None = None,
+        attempt: int | None = None,
         **details: object,
     ) -> None:
         record = {
@@ -190,17 +206,24 @@ class _ChapterLogContext:
 
 
 def _draft_section_with_retries(
-    *, log_context: _ChapterLogContext,
-    client: OmpClient, translation_model: str, target_lang: str,
-    section: _LiveSection, original_heading: str | None, is_first_section: bool,
+    *,
+    log_context: _ChapterLogContext,
+    client: OmpClient,
+    translation_model: str,
+    target_lang: str,
+    section: _LiveSection,
+    original_heading: str | None,
+    is_first_section: bool,
     preceding_draft_paragraphs: Sequence[str],
 ) -> DraftResult:
     while True:
         section.attempts += 1
         try:
             return draft_section(
-                client=client, model_selector=translation_model,
-                target_lang=target_lang, source_paragraphs=section.part,
+                client=client,
+                model_selector=translation_model,
+                target_lang=target_lang,
+                source_paragraphs=section.part,
                 original_heading=original_heading,
                 is_first_section=is_first_section,
                 preceding_draft_paragraphs=preceding_draft_paragraphs,
@@ -209,8 +232,10 @@ def _draft_section_with_retries(
             if section.attempts >= MAX_STRUCTURAL_ATTEMPTS:
                 raise
             log_context.log(
-                stage="draft", outcome="retry",
-                reason=str(exc), attempt=section.attempts,
+                stage="draft",
+                outcome="retry",
+                reason=str(exc),
+                attempt=section.attempts,
                 message=(
                     f"chapter {log_context.chapter_num}: draft format failure on attempt "
                     f"{section.attempts}; retrying section"
@@ -219,7 +244,8 @@ def _draft_section_with_retries(
 
 
 def _offending_section_indices(
-    sections: Sequence[_LiveSection], offending_source_seqs: set[int],
+    sections: Sequence[_LiveSection],
+    offending_source_seqs: set[int],
 ) -> set[int]:
     indices: set[int] = set()
     offset = 0
@@ -232,8 +258,14 @@ def _offending_section_indices(
 
 
 def translate_chapter(
-    paths: store.WorkspacePaths, *, chapter_num: int, client: OmpClient,
-    translation_model: str, cheap_model: str, target_lang: str, no_review: bool,
+    paths: store.WorkspacePaths,
+    *,
+    chapter_num: int,
+    client: OmpClient,
+    translation_model: str,
+    cheap_model: str,
+    target_lang: str,
+    no_review: bool,
     sections: Sequence[Sequence[SourceParagraph]] | None = None,
     output_budget: int | None = None,
     alignment_input_budget: int = CHEAP_MODEL_INPUT_BUDGET_TOKENS,
@@ -241,8 +273,9 @@ def translate_chapter(
     if output_budget is not None and output_budget <= 0:
         raise ValueError("output_budget must be greater than zero")
     with closing(store.open_readonly(paths.db_path)) as conn, store.read_transaction(conn):
-        row = conn.execute("SELECT original_heading FROM chapters WHERE chapter_num = ?",
-                           (chapter_num,)).fetchone()
+        row = conn.execute(
+            "SELECT original_heading FROM chapters WHERE chapter_num = ?", (chapter_num,)
+        ).fetchone()
         if row is None:
             raise ValueError(f"Chapter {chapter_num} does not exist")
         source = _load_source_paragraphs(conn, chapter_num)
@@ -274,19 +307,23 @@ def translate_chapter(
     else:
         decision = compute_section_cap(samples or [], output_budget)
         parts = plan_sections(source, decision.cap_units)
-    if not parts or any(not part for part in parts) or [p for part in parts for p in part] != source:
+    if (
+        not parts
+        or any(not part for part in parts)
+        or [p for part in parts for p in part] != source
+    ):
         raise ValueError("Sections must partition the chapter source in order")
     if decision is None:
         log_context.log(
-            stage="sectioning", outcome="planned",
+            stage="sectioning",
+            outcome="planned",
             reason="explicit_sections",
             message=f"chapter {chapter_num}: using {len(parts)} explicit section(s)",
             section_count=len(parts),
         )
     else:
         cap_detail = (
-            f"calibration cap adjusted {DEFAULT_SECTION_TARGET_UNITS} -> "
-            f"{decision.cap_units} units"
+            f"calibration cap adjusted {DEFAULT_SECTION_TARGET_UNITS} -> {decision.cap_units} units"
             if decision.adjusted
             else f"calibration cap {decision.cap_units} units"
         )
@@ -296,24 +333,29 @@ def translate_chapter(
             else f"median ratio {decision.median_ratio:.2f}"
         )
         log_context.log(
-            stage="sectioning", outcome="planned",
+            stage="sectioning",
+            outcome="planned",
             reason=(
-                "calibration_adjusted" if decision.adjusted
+                "calibration_adjusted"
+                if decision.adjusted
                 else ("cold_start" if decision.median_ratio is None else "calibration_unchanged")
             ),
             message=(
                 f"chapter {chapter_num}: planned {len(parts)} section(s); {cap_detail} "
                 f"(samples={decision.sample_count}, {sample_detail})"
             ),
-            section_count=len(parts), cap_units=decision.cap_units,
+            section_count=len(parts),
+            cap_units=decision.cap_units,
             default_cap_units=DEFAULT_SECTION_TARGET_UNITS,
-            sample_count=decision.sample_count, median_ratio=decision.median_ratio,
+            sample_count=decision.sample_count,
+            median_ratio=decision.median_ratio,
             adjusted=decision.adjusted,
         )
 
     def log_alignment_fallback(fallback: OverflowFallbackResult[AlignmentOut]) -> None:
         log_context.log(
-            stage="alignment", outcome="section_level_fallback",
+            stage="alignment",
+            outcome="section_level_fallback",
             reason=fallback.fallback_reason or "unknown",
             message=(
                 f"chapter {chapter_num}: alignment overflow fallback "
@@ -338,8 +380,10 @@ def translate_chapter(
                     stage = "draft"
                     try:
                         drafted = _draft_section_with_retries(
-                            log_context=log_context, client=client,
-                            translation_model=translation_model, target_lang=target_lang,
+                            log_context=log_context,
+                            client=client,
+                            translation_model=translation_model,
+                            target_lang=target_lang,
                             section=section,
                             original_heading=row[0] if index == 0 else None,
                             is_first_section=index == 0,
@@ -350,7 +394,9 @@ def translate_chapter(
                             raise
                         left, right = split_section_in_half(section.part)
                         log_context.log(
-                            stage="draft", outcome="halved", reason="length",
+                            stage="draft",
+                            outcome="halved",
+                            reason="length",
                             attempt=section.attempts,
                             message=(
                                 f"chapter {chapter_num}: length truncation on section "
@@ -359,10 +405,12 @@ def translate_chapter(
                             ),
                             section_index=index + 1,
                             paragraph_count=len(section.part),
-                            left_paragraphs=len(left), right_paragraphs=len(right),
+                            left_paragraphs=len(left),
+                            right_paragraphs=len(right),
                         )
-                        live_sections[index:index + 1] = [
-                            _LiveSection(left), _LiveSection(right),
+                        live_sections[index : index + 1] = [
+                            _LiveSection(left),
+                            _LiveSection(right),
                         ]
                         continue
                     section.draft = drafted.paragraphs
@@ -373,7 +421,8 @@ def translate_chapter(
                 index += 1
             stage = "alignment"
             log_context.log(
-                stage="alignment", outcome="started",
+                stage="alignment",
+                outcome="started",
                 message=(
                     f"chapter {chapter_num}: aligning {len(assembled)} paragraph(s) "
                     f"across {len(live_sections)} section(s)"
@@ -383,11 +432,14 @@ def translate_chapter(
             )
             try:
                 alignment = align_chapter(
-                    client=client, model_selector=cheap_model,
-                    source_paragraphs=source, target_paragraphs=assembled,
+                    client=client,
+                    model_selector=cheap_model,
+                    source_paragraphs=source,
+                    target_paragraphs=assembled,
                     section_slices=[
                         SectionAlignmentSlice(
-                            tuple(section.part), tuple(section.draft or ()),
+                            tuple(section.part),
+                            tuple(section.draft or ()),
                         )
                         for section in live_sections
                     ],
@@ -406,8 +458,10 @@ def translate_chapter(
                     live_sections[index].draft = None
                     live_sections[index].output_tokens = None
                 log_context.log(
-                    stage="alignment", outcome="retry",
-                    reason=str(exc), attempt=live_sections[min(retry_indices)].attempts,
+                    stage="alignment",
+                    outcome="retry",
+                    reason=str(exc),
+                    attempt=live_sections[min(retry_indices)].attempts,
                     message=(
                         f"chapter {chapter_num}: alignment invariant failure; retrying "
                         f"{len(retry_indices)} offending section(s)"
@@ -419,7 +473,8 @@ def translate_chapter(
     except (WorkerError, AlignmentInvariantError, DraftFormatError) as exc:
         log_path = exc.log_path if isinstance(exc, WorkerError) else None
         log_context.log(
-            stage=stage, outcome="halted",
+            stage=stage,
+            outcome="halted",
             reason=str(exc),
             message=f"chapter {chapter_num}: halted at stage {stage}: {exc}",
             error_log_path=str(log_path) if log_path is not None else None,
@@ -438,32 +493,35 @@ def translate_chapter(
         conn.execute(
             "UPDATE chapters SET draft_prose = ?, draft_alignment = ?, translated_heading = ?, "
             "translation_status = 'translated', proofread_status = 'pending', needs_regen = 0 "
-            "WHERE chapter_num = ?", (prose_json, alignment_json, heading, chapter_num))
+            "WHERE chapter_num = ?",
+            (prose_json, alignment_json, heading, chapter_num),
+        )
         for section in live_sections:
             source_units = estimate_paragraphs_units(section.part)
-            if (
-                source_units <= 0
-                or section.output_tokens is None
-                or section.output_tokens <= 0
-            ):
+            if source_units <= 0 or section.output_tokens is None or section.output_tokens <= 0:
                 continue
             store.record_calibration_sample(
-                conn, model_id=translation_model, role="draft",
+                conn,
+                model_id=translation_model,
+                role="draft",
                 source_units=source_units,
                 reported_output_tokens=section.output_tokens,
             )
         if no_review:
             # Char-ratio diagnostics apply to final_prose commits only (never Tx 1 drafts).
             diagnostic = evaluate_char_ratio_diagnostic(
-                conn, chapter_num=chapter_num,
+                conn,
+                chapter_num=chapter_num,
                 source_texts=[paragraph.text for paragraph in source],
                 target_texts=assembled,
             )
             first_publication = conn.execute(
-                "SELECT final_prose IS NULL FROM chapters WHERE chapter_num = ?",
-                (chapter_num,)).fetchone()[0]
-            conn.execute("UPDATE chapters SET final_prose = ?, final_alignment = ? "
-                         "WHERE chapter_num = ?", (prose_json, alignment_json, chapter_num))
+                "SELECT final_prose IS NULL FROM chapters WHERE chapter_num = ?", (chapter_num,)
+            ).fetchone()[0]
+            conn.execute(
+                "UPDATE chapters SET final_prose = ?, final_alignment = ? WHERE chapter_num = ?",
+                (prose_json, alignment_json, chapter_num),
+            )
             conn.execute("DELETE FROM review_queue WHERE chapter_num = ?", (chapter_num,))
             if diagnostic is not None:
                 conn.execute(
@@ -472,15 +530,21 @@ def translate_chapter(
                     "VALUES (?, NULL, 'char_ratio_outlier', 'advisory', 'diagnostic', ?, 'open')",
                     (chapter_num, diagnostic.reason),
                 )
-            conn.execute("UPDATE book_meta SET content_version = content_version + 1, "
-                         "chapters_since_backup = chapters_since_backup + ? WHERE id = 1",
-                         (first_publication,))
-        conn.execute("UPDATE book_meta SET last_error_stage = NULL, last_error_message = NULL, "
-                     "last_error_log_path = NULL WHERE id = 1")
+            conn.execute(
+                "UPDATE book_meta SET content_version = content_version + 1, "
+                "chapters_since_backup = chapters_since_backup + ? WHERE id = 1",
+                (first_publication,),
+            )
+        conn.execute(
+            "UPDATE book_meta SET last_error_stage = NULL, last_error_message = NULL, "
+            "last_error_log_path = NULL WHERE id = 1"
+        )
         content_version = conn.execute(
-            "SELECT content_version FROM book_meta WHERE id = 1").fetchone()[0]
+            "SELECT content_version FROM book_meta WHERE id = 1"
+        ).fetchone()[0]
     log_context.log(
-        stage="commit", outcome="committed",
+        stage="commit",
+        outcome="committed",
         message=(
             f"chapter {chapter_num}: committed draft ({len(assembled)} paragraph(s), "
             f"content_version={content_version})"
@@ -497,24 +561,27 @@ def translate_chapter(
         except OSError as exc:
             logger.warning(
                 "Export skipped for locked or unwritable output %s (stale published_version): %s",
-                paths.output_txt_path(target_lang), exc,
+                paths.output_txt_path(target_lang),
+                exc,
             )
             log_context.log(
-                stage="export", outcome="stale_output", reason=str(exc),
-                message=(
-                    f"chapter {chapter_num}: export skipped for locked or unwritable output"
-                ),
+                stage="export",
+                outcome="stale_output",
+                reason=str(exc),
+                message=(f"chapter {chapter_num}: export skipped for locked or unwritable output"),
             )
         else:
             with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
-                conn.execute("UPDATE book_meta SET published_version = ?, overrides_sha256 = ? "
-                             "WHERE id = 1", (content_version, overrides_hash))
+                conn.execute(
+                    "UPDATE book_meta SET published_version = ?, overrides_sha256 = ? WHERE id = 1",
+                    (content_version, overrides_hash),
+                )
             published = True
             log_context.log(
-                stage="export", outcome="published",
+                stage="export",
+                outcome="published",
                 message=(
-                    f"chapter {chapter_num}: published output "
-                    f"(published_version={content_version})"
+                    f"chapter {chapter_num}: published output (published_version={content_version})"
                 ),
                 published_version=content_version,
             )
@@ -522,11 +589,17 @@ def translate_chapter(
 
 
 def run_translation(
-    book_path: Path | str, *, translation_model: str | None = None,
-    cheap_model: str | None = None, target_lang: str | None = None,
-    no_review: bool | None = None, client: OmpClient | None = None,
-    sectioner: Callable[[Sequence[SourceParagraph]], Sequence[Sequence[SourceParagraph]]] | None = None,
-    input_budget: int | None = None, output_budget: int | None = None,
+    book_path: Path | str,
+    *,
+    translation_model: str | None = None,
+    cheap_model: str | None = None,
+    target_lang: str | None = None,
+    no_review: bool | None = None,
+    client: OmpClient | None = None,
+    sectioner: Callable[[Sequence[SourceParagraph]], Sequence[Sequence[SourceParagraph]]]
+    | None = None,
+    input_budget: int | None = None,
+    output_budget: int | None = None,
 ) -> RunSummary:
     if input_budget is not None and input_budget <= 0:
         raise ValueError("input_budget must be greater than zero")
@@ -536,61 +609,93 @@ def run_translation(
     if not paths.db_path.is_file():
         if not translation_model:
             raise ValueError("New books require --translation-model")
-        prepare_book(paths.book_path, translation_model=translation_model,
-                     cheap_model=cheap_model or translation_model, target_lang=target_lang or "ru",
-                     no_review=bool(no_review),
-                     input_budget=(
-                         input_budget if input_budget is not None else DEFAULT_INPUT_BUDGET_TOKENS
-                     ),
-                     output_budget=(
-                         output_budget if output_budget is not None else DEFAULT_OUTPUT_BUDGET_TOKENS
-                     ))
+        prepare_book(
+            paths.book_path,
+            translation_model=translation_model,
+            cheap_model=cheap_model or translation_model,
+            target_lang=target_lang or "ru",
+            no_review=bool(no_review),
+            input_budget=(
+                input_budget if input_budget is not None else DEFAULT_INPUT_BUDGET_TOKENS
+            ),
+            output_budget=(
+                output_budget if output_budget is not None else DEFAULT_OUTPUT_BUDGET_TOKENS
+            ),
+        )
     with closing(store.open_readonly(paths.db_path)) as conn, store.read_transaction(conn):
-        meta = conn.execute("SELECT translation_model, cheap_model, target_lang, no_review, "
-                            "input_budget, output_budget FROM book_meta WHERE id = 1").fetchone()
+        meta = conn.execute(
+            "SELECT translation_model, cheap_model, target_lang, no_review, "
+            "input_budget, output_budget FROM book_meta WHERE id = 1"
+        ).fetchone()
         if meta is None:
             raise ValueError("Book metadata row is missing; book is not prepared")
         translation_model = translation_model or meta[0]
         cheap_model = cheap_model or meta[1] or translation_model
         target_lang = target_lang if target_lang is not None else (meta[2] or "ru")
         no_review = bool(meta[3]) if no_review is None else no_review
-        input_budget = input_budget if input_budget is not None else (
-            meta[4] if meta[4] is not None else DEFAULT_INPUT_BUDGET_TOKENS
+        input_budget = (
+            input_budget
+            if input_budget is not None
+            else (meta[4] if meta[4] is not None else DEFAULT_INPUT_BUDGET_TOKENS)
         )
-        output_budget = output_budget if output_budget is not None else (
-            meta[5] if meta[5] is not None else DEFAULT_OUTPUT_BUDGET_TOKENS
+        output_budget = (
+            output_budget
+            if output_budget is not None
+            else (meta[5] if meta[5] is not None else DEFAULT_OUTPUT_BUDGET_TOKENS)
         )
-        pending = [row[0] for row in conn.execute(
-            "SELECT chapter_num FROM chapters WHERE origin != 'seed' "
-            "AND (translation_status = 'pending' OR needs_regen = 1) ORDER BY chapter_num")]
+        pending = [
+            row[0]
+            for row in conn.execute(
+                "SELECT chapter_num FROM chapters WHERE origin != 'seed' "
+                "AND (translation_status = 'pending' OR needs_regen = 1) ORDER BY chapter_num"
+            )
+        ]
     if not translation_model:
         raise ValueError("Translation requires --translation-model")
     with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
-        conn.execute("UPDATE book_meta SET translation_model = ?, cheap_model = ?, target_lang = ?, "
-                     "no_review = ?, run_state = 'running' WHERE id = 1",
-                     (translation_model, cheap_model, target_lang, int(no_review)))
-        store.update_book_budgets(
-            conn, input_budget=input_budget, output_budget=output_budget
+        conn.execute(
+            "UPDATE book_meta SET translation_model = ?, cheap_model = ?, target_lang = ?, "
+            "no_review = ?, run_state = 'running' WHERE id = 1",
+            (translation_model, cheap_model, target_lang, int(no_review)),
         )
+        store.update_book_budgets(conn, input_budget=input_budget, output_budget=output_budget)
     results: list[ChapterRunResult] = []
-    owned_client = (OmpClient(logs_dir=paths.logs_dir, omp_exe=shutil.which("omp") or "omp")
-                    if client is None else nullcontext(client))
+    owned_client = (
+        OmpClient(logs_dir=paths.logs_dir, omp_exe=shutil.which("omp") or "omp")
+        if client is None
+        else nullcontext(client)
+    )
     with owned_client as active_client:
         for chapter_num in pending:
             sections = None
             if sectioner is not None:
-                with closing(store.open_readonly(paths.db_path)) as conn, store.read_transaction(conn):
+                with (
+                    closing(store.open_readonly(paths.db_path)) as conn,
+                    store.read_transaction(conn),
+                ):
                     source = _load_source_paragraphs(conn, chapter_num)
                 sections = sectioner(source)
-            results.append(translate_chapter(
-                paths, chapter_num=chapter_num, client=active_client,
-                translation_model=translation_model, cheap_model=cheap_model,
-                target_lang=target_lang, no_review=no_review, sections=sections,
-                output_budget=output_budget))
+            results.append(
+                translate_chapter(
+                    paths,
+                    chapter_num=chapter_num,
+                    client=active_client,
+                    translation_model=translation_model,
+                    cheap_model=cheap_model,
+                    target_lang=target_lang,
+                    no_review=no_review,
+                    sections=sections,
+                    output_budget=output_budget,
+                )
+            )
     with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
         conn.execute("UPDATE book_meta SET run_state = 'idle' WHERE id = 1")
     published = bool(results) and results[-1].published
-    return RunSummary(paths.book_path, len(results), published,
-                      paths.output_txt_path(target_lang) if published else None,
-                      paths.glossary_path if published else None,
-                      sum(result.diagnostic is not None for result in results))
+    return RunSummary(
+        paths.book_path,
+        len(results),
+        published,
+        paths.output_txt_path(target_lang) if published else None,
+        paths.glossary_path if published else None,
+        sum(result.diagnostic is not None for result in results),
+    )

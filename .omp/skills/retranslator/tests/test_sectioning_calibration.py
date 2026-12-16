@@ -1,4 +1,5 @@
 from contextlib import closing
+from typing import Literal
 
 import pytest
 from hypothesis import given, settings
@@ -17,6 +18,8 @@ from retranslator.sectioning import (
 )
 from retranslator.translation import SourceParagraph
 
+_SURROGATE_CATEGORIES: tuple[Literal["Cs"], ...] = ("Cs",)
+
 
 @pytest.mark.parametrize(
     ("raw", "expected"),
@@ -27,7 +30,8 @@ def test_parse_token_budget_accepts_positive_integers_and_k_suffix(raw, expected
 
 
 @pytest.mark.parametrize(
-    "raw", [0, -1, "0", "-5", "16kb", "k", "", "1.5k", "abc", None],
+    "raw",
+    [0, -1, "0", "-5", "16kb", "k", "", "1.5k", "abc", None],
 )
 def test_parse_token_budget_rejects_invalid_and_nonpositive_values(raw):
     with pytest.raises((TypeError, ValueError)):
@@ -70,9 +74,7 @@ def test_plan_sections_balances_units_instead_of_greedy_remainder():
 
 def test_plan_sections_snaps_split_to_nearby_scene_break():
     texts = ["a" * 400] * 4 + ["***"] + ["a" * 400] * 5
-    paragraphs = [
-        SourceParagraph(seq, text, text == "***") for seq, text in enumerate(texts, 1)
-    ]
+    paragraphs = [SourceParagraph(seq, text, text == "***") for seq, text in enumerate(texts, 1)]
 
     sections = plan_sections(paragraphs, 600)
 
@@ -85,9 +87,7 @@ def test_plan_sections_snaps_when_scene_break_after_boundary_is_within_window():
     # Ideal boundary lands at index 5 (400.75 of 800.75 units); scene break at index 2
     # has after-boundary 3, which is within ±2 paragraphs of boundary 5.
     texts = ["a" * 400] * 2 + ["***"] + ["a" * 400] * 6
-    paragraphs = [
-        SourceParagraph(seq, text, text == "***") for seq, text in enumerate(texts, 1)
-    ]
+    paragraphs = [SourceParagraph(seq, text, text == "***") for seq, text in enumerate(texts, 1)]
 
     sections = plan_sections(paragraphs, 600)
 
@@ -106,7 +106,9 @@ def test_plan_sections_handles_empty_and_single_paragraph_inputs():
 @given(
     st.lists(
         st.tuples(
-            st.text(alphabet=st.characters(blacklist_categories=("Cs",)), max_size=40),
+            st.text(
+                alphabet=st.characters(blacklist_categories=_SURROGATE_CATEGORIES), max_size=40
+            ),
             st.booleans(),
         ),
         min_size=0,
@@ -115,12 +117,8 @@ def test_plan_sections_handles_empty_and_single_paragraph_inputs():
     st.integers(min_value=1, max_value=80),
     st.integers(min_value=0, max_value=3),
 )
-def test_plan_sections_partitions_input_in_order_without_empty_sections(
-    items, target_units, snap
-):
-    paragraphs = [
-        SourceParagraph(seq, text, scene) for seq, (text, scene) in enumerate(items, 1)
-    ]
+def test_plan_sections_partitions_input_in_order_without_empty_sections(items, target_units, snap):
+    paragraphs = [SourceParagraph(seq, text, scene) for seq, (text, scene) in enumerate(items, 1)]
 
     sections = plan_sections(paragraphs, target_units, snap_paragraphs=snap)
 
@@ -180,20 +178,35 @@ def _database(tmp_path):
 
 def test_record_and_load_calibration_samples_filter_validity_and_window(tmp_path):
     with closing(_database(tmp_path)) as conn:
-        assert store.record_calibration_sample(
-            conn, model_id="m1", role="draft", source_units=1.0, reported_output_tokens=40
-        ) is True
-        assert store.record_calibration_sample(
-            conn, model_id="m1", role="draft", source_units=0.0, reported_output_tokens=40
-        ) is False
-        assert store.record_calibration_sample(
-            conn, model_id="m1", role="draft", source_units=10.0, reported_output_tokens=0
-        ) is False
+        assert (
+            store.record_calibration_sample(
+                conn, model_id="m1", role="draft", source_units=1.0, reported_output_tokens=40
+            )
+            is True
+        )
+        assert (
+            store.record_calibration_sample(
+                conn, model_id="m1", role="draft", source_units=0.0, reported_output_tokens=40
+            )
+            is False
+        )
+        assert (
+            store.record_calibration_sample(
+                conn, model_id="m1", role="draft", source_units=10.0, reported_output_tokens=0
+            )
+            is False
+        )
         for tokens in range(1, 26):
-            assert store.record_calibration_sample(
-                conn, model_id="m1", role="draft",
-                source_units=1.0, reported_output_tokens=tokens,
-            ) is True
+            assert (
+                store.record_calibration_sample(
+                    conn,
+                    model_id="m1",
+                    role="draft",
+                    source_units=1.0,
+                    reported_output_tokens=tokens,
+                )
+                is True
+            )
         with pytest.raises(ValueError):
             store.record_calibration_sample(
                 conn, model_id="m1", role="review", source_units=1.0, reported_output_tokens=5
@@ -226,9 +239,7 @@ def test_calibration_samples_are_isolated_by_model_and_role(tmp_path):
             CalibrationSample(2.0, 20)
         ]
         assert store.load_calibration_samples(conn, model_id="m3", role="draft") == []
-        assert store.load_calibration_samples(
-            conn, model_id="m1", role="draft", limit=0
-        ) == []
+        assert store.load_calibration_samples(conn, model_id="m1", role="draft", limit=0) == []
 
 
 def test_update_book_budgets_updates_only_supplied_fields(tmp_path):

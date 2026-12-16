@@ -71,18 +71,110 @@ class EncodingProbeResult:
         return json.dumps(report, ensure_ascii=False)
 
 
-_RUSSIAN_WORDS = frozenset({
-    "глава", "главы", "пролог", "эпилог", "он", "она", "они", "оно", "я", "ты", "мы", "вы",
-    "и", "в", "во", "не", "на", "но", "что", "это", "был", "была", "было", "были", "как",
-    "его", "ее", "её", "их", "из", "за", "по", "к", "с", "со", "у", "от", "до", "для", "уже",
-    "еще", "ещё", "только", "когда", "все", "всё", "так", "то", "том", "тут", "там", "да", "нет",
-    "сказал", "сказала", "один", "два", "первый", "первая", "второй", "вторая", "человек",
-    "домой", "вернулся", "история", "время", "день", "ночь",
-})
-_RUSSIAN_PAIRS = frozenset({
-    "ст", "но", "то", "на", "ен", "ов", "ни", "ра", "во", "ко", "ро", "по", "пр", "не",
-    "ал", "ос", "го", "ли", "ре", "от", "ер", "ор", "та", "ан", "ла", "ел", "ол", "ет",
-})
+_RUSSIAN_WORDS = frozenset(
+    {
+        "глава",
+        "главы",
+        "пролог",
+        "эпилог",
+        "он",
+        "она",
+        "они",
+        "оно",
+        "я",
+        "ты",
+        "мы",
+        "вы",
+        "и",
+        "в",
+        "во",
+        "не",
+        "на",
+        "но",
+        "что",
+        "это",
+        "был",
+        "была",
+        "было",
+        "были",
+        "как",
+        "его",
+        "ее",
+        "её",
+        "их",
+        "из",
+        "за",
+        "по",
+        "к",
+        "с",
+        "со",
+        "у",
+        "от",
+        "до",
+        "для",
+        "уже",
+        "еще",
+        "ещё",
+        "только",
+        "когда",
+        "все",
+        "всё",
+        "так",
+        "то",
+        "том",
+        "тут",
+        "там",
+        "да",
+        "нет",
+        "сказал",
+        "сказала",
+        "один",
+        "два",
+        "первый",
+        "первая",
+        "второй",
+        "вторая",
+        "человек",
+        "домой",
+        "вернулся",
+        "история",
+        "время",
+        "день",
+        "ночь",
+    }
+)
+_RUSSIAN_PAIRS = frozenset(
+    {
+        "ст",
+        "но",
+        "то",
+        "на",
+        "ен",
+        "ов",
+        "ни",
+        "ра",
+        "во",
+        "ко",
+        "ро",
+        "по",
+        "пр",
+        "не",
+        "ал",
+        "ос",
+        "го",
+        "ли",
+        "ре",
+        "от",
+        "ер",
+        "ор",
+        "та",
+        "ан",
+        "ла",
+        "ел",
+        "ол",
+        "ет",
+    }
+)
 _RUSSIAN_VOWELS = frozenset("аеёиоуыэюя")
 _RUSSIAN_RARE_LETTERS = frozenset("ъыьэфщцчшжю")
 
@@ -95,8 +187,7 @@ def _plausibility(text: str) -> float:
         return 0.0
     denominator = len(letters)
     cjk = sum(
-        "\u3400" <= char <= "\u9fff" or "\U00020000" <= char <= "\U000323af"
-        for char in letters
+        "\u3400" <= char <= "\u9fff" or "\U00020000" <= char <= "\U000323af" for char in letters
     )
     standard_letters = [
         char.casefold() for char in letters if char.casefold() in RUSSIAN_LETTER_FREQUENCIES
@@ -117,19 +208,17 @@ def _plausibility(text: str) -> float:
         if folded == "глава":
             headings += 1
         pairs += sum(
-            folded[index:index + 2] in _RUSSIAN_PAIRS
-            for index in range(len(folded) - 1)
+            folded[index : index + 2] in _RUSSIAN_PAIRS for index in range(len(folded) - 1)
         )
-        if word.islower() or (
-            word[0].isupper() and (len(word) == 1 or word[1:].islower())
-        ):
+        if word.islower() or (word[0].isupper() and (len(word) == 1 or word[1:].islower())):
             shape_points += ENCODING_PLAUSIBILITY_WORD_VALID_SCORE
         elif word.isupper():
             shape_points += ENCODING_PLAUSIBILITY_WORD_UPPERCASE_SCORE
         else:
             shape_points += ENCODING_PLAUSIBILITY_WORD_MIXED_CASE_SCORE
-        if (len(word) >= ENCODING_PLAUSIBILITY_MIN_WORD_LENGTH_FOR_VOWEL
-                and not any(char in _RUSSIAN_VOWELS for char in folded)):
+        if len(word) >= ENCODING_PLAUSIBILITY_MIN_WORD_LENGTH_FOR_VOWEL and not any(
+            char in _RUSSIAN_VOWELS for char in folded
+        ):
             shape_points += ENCODING_PLAUSIBILITY_WORD_VOWELLESS_SCORE
     shape_ratio = shape_points / len(words) if words else 0.0
 
@@ -154,15 +243,13 @@ def _plausibility(text: str) -> float:
         if variance:
             correlation = covariance / variance
     rare_ratio = (
-        sum(char in _RUSSIAN_RARE_LETTERS for char in standard_letters)
-        / len(standard_letters)
+        sum(char in _RUSSIAN_RARE_LETTERS for char in standard_letters) / len(standard_letters)
         if standard_letters
         else 0.0
     )
     box_drawing = sum("\u2500" <= char <= "\u259f" for char in text)
     controls = sum(
-        unicodedata.category(char) in {"Cc", "Co", "Cn"} and char not in "\n\r\t"
-        for char in text
+        unicodedata.category(char) in {"Cc", "Co", "Cn"} and char not in "\n\r\t" for char in text
     )
     return (
         ENCODING_PLAUSIBILITY_CJK_WEIGHT * cjk / denominator
@@ -185,9 +272,7 @@ def probe_encoding(raw: bytes, *, manual_encoding: str | None = None) -> Encodin
     def decisive(encoding: str, method: str, manual: bool = False) -> EncodingProbeResult:
         text = raw.decode(encoding, errors="strict")
         candidates.append(CandidateProbe(encoding, True, 1.0, method))
-        return EncodingProbeResult(
-            encoding, text, method, tuple(candidates), 1.0, False, manual
-        )
+        return EncodingProbeResult(encoding, text, method, tuple(candidates), 1.0, False, manual)
 
     if manual_encoding is not None:
         return decisive(codecs.lookup(manual_encoding).name, "manual", True)
@@ -209,14 +294,15 @@ def probe_encoding(raw: bytes, *, manual_encoding: str | None = None) -> Encodin
             candidates.append(CandidateProbe(encoding, False, 0.0, str(error)))
         else:
             score = _plausibility(text)
-            candidates.append(CandidateProbe(
-                encoding, True, score, "Russian words and CJK plausibility"
-            ))
+            candidates.append(
+                CandidateProbe(encoding, True, score, "Russian words and CJK plausibility")
+            )
             if score > best_score:
                 best_score, best_text = score, text
     ranked = sorted(
         (candidate for candidate in candidates if candidate.decoded_ok),
-        key=lambda candidate: candidate.score, reverse=True,
+        key=lambda candidate: candidate.score,
+        reverse=True,
     )
     winner = ranked[0]
     margin = winner.score - ranked[1].score if len(ranked) > 1 else winner.score
@@ -225,16 +311,25 @@ def probe_encoding(raw: bytes, *, manual_encoding: str | None = None) -> Encodin
     if tied:
         match = from_bytes(raw).best()
         if match is None:
-            raise UnicodeError("Unable to resolve tied encoding candidates; specify encoding manually")
+            raise UnicodeError(
+                "Unable to resolve tied encoding candidates; specify encoding manually"
+            )
         encoding = codecs.lookup(match.encoding).name
         best_text = raw.decode(encoding, errors="strict")
         if encoding not in {candidate.encoding for candidate in candidates}:
-            candidates.append(CandidateProbe(
-                encoding, True, _plausibility(best_text), "charset-normalizer tie-breaker"
-            ))
+            candidates.append(
+                CandidateProbe(
+                    encoding, True, _plausibility(best_text), "charset-normalizer tie-breaker"
+                )
+            )
     return EncodingProbeResult(
-        encoding, best_text, "charset-normalizer" if tied else "deterministic",
-        tuple(candidates), margin, tied, False,
+        encoding,
+        best_text,
+        "charset-normalizer" if tied else "deterministic",
+        tuple(candidates),
+        margin,
+        tied,
+        False,
     )
 
 
@@ -315,10 +410,14 @@ class PrepareSummary:
 
 def normalize_unicode_text(text: str) -> str:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    return unicodedata.normalize("NFC", "".join(
-        char for char in text
-        if char != "\ufeff" and (unicodedata.category(char) != "Cc" or char in "\n\t")
-    ))
+    return unicodedata.normalize(
+        "NFC",
+        "".join(
+            char
+            for char in text
+            if char != "\ufeff" and (unicodedata.category(char) != "Cc" or char in "\n\t")
+        ),
+    )
 
 
 _SPELLED_NUMBER = (
@@ -356,27 +455,33 @@ _CHAPTER = re.compile(
 )
 _SPECIAL_SECTIONS = (
     ("prologue", re.compile(r"^(?:序章|序幕|楔子|引子|prologue\b|пролог\b)", re.IGNORECASE)),
-    ("epilogue", re.compile(r"^(?:终章|終章|尾声|尾聲|后记|後記|epilogue\b|эпилог\b)", re.IGNORECASE)),
+    (
+        "epilogue",
+        re.compile(r"^(?:终章|終章|尾声|尾聲|后记|後記|epilogue\b|эпилог\b)", re.IGNORECASE),
+    ),
     ("extra", re.compile(r"^(?:番外|外传|外傳|extra\b|side story\b|интерлюдия\b)", re.IGNORECASE)),
 )
 _SCENE_BREAK = re.compile(r"^(?:\*\s*){3,}$|^(?:[-—=◇]\s*){3,}$")
-_SYNOPSIS = re.compile(
-    r"^(?:内容简介|內容簡介|synopsis|аннотация)(?:\s*[:：].*)?$", re.IGNORECASE
+_SYNOPSIS = re.compile(r"^(?:内容简介|內容簡介|synopsis|аннотация)(?:\s*[:：].*)?$", re.IGNORECASE)
+_TOC = re.compile(
+    r"^(?:目录|目錄|table of contents|contents|оглавление|содержание)\s*[:：]?$", re.IGNORECASE
 )
-_TOC = re.compile(r"^(?:目录|目錄|table of contents|contents|оглавление|содержание)\s*[:：]?$", re.IGNORECASE)
 _COMMENTARY = re.compile(
     r"^(?:ps\s*[:：]|作者有话说\s*[:：]?|作者有話說\s*[:：]?|译者注\s*[:：]?|"
     r"譯者注\s*[:：]?|author['’]s note\s*[:：]?|t/n\s*[:：]|"
-    r"примечание переводчика\s*[:：]?)", re.IGNORECASE
+    r"примечание переводчика\s*[:：]?)",
+    re.IGNORECASE,
 )
 _NAVIGATION = re.compile(
     r"^(?:(?:上一章|下一章|返回目录|返回目錄|previous chapter|next chapter|"
-    r"back to contents)\s*[|<>«»/\-]*\s*)+$|^(?:https?://|www\.)\S+$", re.IGNORECASE
+    r"back to contents)\s*[|<>«»/\-]*\s*)+$|^(?:https?://|www\.)\S+$",
+    re.IGNORECASE,
 )
 _ADVERTISEMENT = re.compile(
     r"^(?:请收藏本站|請收藏本站|最新章节|最新章節|求收藏|求推荐|求推薦|"
     r"vip\s*(?:章节|章節|chapter|下载)|(?:免费|免費)?(?:下载|下載)(?:本书|本書|全本)|"
-    r"(?:subscribe|buy|download)\s+(?:vip|the full (?:book|novel)))", re.IGNORECASE
+    r"(?:subscribe|buy|download)\s+(?:vip|the full (?:book|novel)))",
+    re.IGNORECASE,
 )
 _DOWNLOAD = re.compile(
     r"^(?:本书由.*整理|本書由.*整理|downloaded from\b|скачано с\b)", re.IGNORECASE
@@ -384,7 +489,8 @@ _DOWNLOAD = re.compile(
 _AMBIGUOUS = re.compile(r"^(?:\[\s*note\s*[:：].*\]|[（(].*[)）])$", re.IGNORECASE)
 _FRONT_MATTER_METADATA = re.compile(
     r"^(?:作者|书名|書名|类型|類型|分类|分類|标签|標籤|状态|狀態|字数|字數|"
-    r"author|title|genre|status|автор|название|жанр)\s*[:：]\s*\S.*$", re.IGNORECASE
+    r"author|title|genre|status|автор|название|жанр)\s*[:：]\s*\S.*$",
+    re.IGNORECASE,
 )
 
 
@@ -434,7 +540,8 @@ def _toc_end(lines: list[str], start: int) -> int:
 def _require_story_prose(book: PreparedBook) -> None:
     if not any(
         not paragraph.is_scene_break
-        for chapter in book.chapters for paragraph in chapter.paragraphs
+        for chapter in book.chapters
+        for paragraph in chapter.paragraphs
     ):
         raise ValueError("No story prose remains after preparation (empty or story-less input)")
 
@@ -453,16 +560,20 @@ def clean_and_split(text: str, *, auto: bool = False) -> PreparedBook:
 
     def finish_chapter() -> None:
         if paragraphs:
-            chapters.append(PreparedChapter(
-                len(chapters) + 1, heading, chapter_volume, kind, tuple(paragraphs)
-            ))
+            chapters.append(
+                PreparedChapter(len(chapters) + 1, heading, chapter_volume, kind, tuple(paragraphs))
+            )
             paragraphs.clear()
 
     def exclude(category: str, start: int, end: int) -> None:
-        excluded.append(ExcludedItem(
-            category, start + 1, end,
-            " / ".join(line.strip() for line in lines[start:end] if line.strip())[:160],
-        ))
+        excluded.append(
+            ExcludedItem(
+                category,
+                start + 1,
+                end,
+                " / ".join(line.strip() for line in lines[start:end] if line.strip())[:160],
+            )
+        )
 
     def exclude_preamble() -> None:
         if not preamble_lines:
@@ -527,16 +638,28 @@ def clean_and_split(text: str, *, auto: bool = False) -> PreparedBook:
             end = index + 1
             while end < len(lines) and lines[end].strip():
                 candidate = lines[end].strip()
-                if (_section_kind(candidate) or _VOLUME.match(candidate)
-                        or _SCENE_BREAK.fullmatch(candidate)):
+                if (
+                    _section_kind(candidate)
+                    or _VOLUME.match(candidate)
+                    or _SCENE_BREAK.fullmatch(candidate)
+                ):
                     break
                 end += 1
             exclude("commentary", index, end)
             index = end
             continue
-        category = next((name for name, pattern in (
-            ("navigation", _NAVIGATION), ("advertisement", _ADVERTISEMENT), ("download", _DOWNLOAD)
-        ) if pattern.match(line)), None)
+        category = next(
+            (
+                name
+                for name, pattern in (
+                    ("navigation", _NAVIGATION),
+                    ("advertisement", _ADVERTISEMENT),
+                    ("download", _DOWNLOAD),
+                )
+                if pattern.match(line)
+            ),
+            None,
+        )
         if category:
             exclude(category, index, index + 1)
             index += 1
@@ -548,9 +671,15 @@ def clean_and_split(text: str, *, auto: bool = False) -> PreparedBook:
                     f"Ambiguous passage on line {index + 1}: {line[:160]}; "
                     "use --auto to retain it or supply workspace prepare.py"
                 )
-            ambiguous.append(AmbiguousPassage(
-                len(chapters) + 1, seq, "Possible commentary or narrator aside", line[:160], True
-            ))
+            ambiguous.append(
+                AmbiguousPassage(
+                    len(chapters) + 1,
+                    seq,
+                    "Possible commentary or narrator aside",
+                    line[:160],
+                    True,
+                )
+            )
         if not chapters and not heading and volume is None:
             preamble_lines.append(index)
         paragraphs.append(PreparedParagraph(seq, line, bool(_SCENE_BREAK.fullmatch(line))))
@@ -585,20 +714,32 @@ def _validate_prepared_book(book: PreparedBook) -> None:
         raise TypeError("Custom prepare() must return PreparedBook")
     for number, chapter in enumerate(book.chapters, 1):
         if chapter.chapter_num != number or chapter.section_kind not in SECTION_KINDS:
-            raise ValueError("Prepared chapters require contiguous 1-based identity and valid section_kind")
+            raise ValueError(
+                "Prepared chapters require contiguous 1-based identity and valid section_kind"
+            )
         if not chapter.paragraphs:
             raise ValueError("Prepared chapter contains no prose paragraphs")
         for seq, paragraph in enumerate(chapter.paragraphs, 1):
             if paragraph.seq != seq or not paragraph.text.strip():
-                raise ValueError("Prepared paragraphs require contiguous 1-based identity and non-empty text")
+                raise ValueError(
+                    "Prepared paragraphs require contiguous 1-based identity and non-empty text"
+                )
     _require_story_prose(book)
 
 
 def prepare_book(
-    book_path: Path | str, *, target_lang: str = "ru", manual_encoding: str | None = None,
-    auto: bool = False, title: str | None = None, author: str | None = None,
-    source_lang: str | None = None, translation_model: str | None = None,
-    editor_model: str | None = None, cheap_model: str | None = None, no_review: bool = False,
+    book_path: Path | str,
+    *,
+    target_lang: str = "ru",
+    manual_encoding: str | None = None,
+    auto: bool = False,
+    title: str | None = None,
+    author: str | None = None,
+    source_lang: str | None = None,
+    translation_model: str | None = None,
+    editor_model: str | None = None,
+    cheap_model: str | None = None,
+    no_review: bool = False,
     input_budget: int = DEFAULT_INPUT_BUDGET_TOKENS,
     output_budget: int = DEFAULT_OUTPUT_BUDGET_TOKENS,
 ) -> PrepareSummary:
@@ -626,35 +767,65 @@ def prepare_book(
     with closing(open_writer(paths.db_path)) as conn:
         init_schema(conn)
         with write_transaction(conn):
-            if conn.execute("SELECT 1 FROM book_meta LIMIT 1").fetchone() or conn.execute(
-                "SELECT 1 FROM chapters LIMIT 1"
-            ).fetchone():
+            if (
+                conn.execute("SELECT 1 FROM book_meta LIMIT 1").fetchone()
+                or conn.execute("SELECT 1 FROM chapters LIMIT 1").fetchone()
+            ):
                 raise ValueError("Book is already prepared; source paragraph identity is immutable")
             conn.execute(
                 "INSERT INTO book_meta (id, title, author, source_path, source_lang, target_lang, "
                 "encoding_report_json, translation_model, editor_model, cheap_model, "
                 "input_budget, editor_input_budget, output_budget, no_review) "
                 "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (title or paths.book_path.stem, author, str(paths.book_path), source_lang,
-                 target_lang, report_json, translation_model, editor_model, cheap_model,
-                 input_budget, EDITOR_INPUT_BUDGET_TOKENS,
-                 output_budget, int(no_review)),
+                (
+                    title or paths.book_path.stem,
+                    author,
+                    str(paths.book_path),
+                    source_lang,
+                    target_lang,
+                    report_json,
+                    translation_model,
+                    editor_model,
+                    cheap_model,
+                    input_budget,
+                    EDITOR_INPUT_BUDGET_TOKENS,
+                    output_budget,
+                    int(no_review),
+                ),
             )
             conn.executemany(
                 "INSERT INTO chapters (chapter_num, original_heading, volume_heading, section_kind) "
                 "VALUES (?, ?, ?, ?)",
-                ((chapter.chapter_num, chapter.original_heading, chapter.volume_heading,
-                  chapter.section_kind) for chapter in book.chapters),
+                (
+                    (
+                        chapter.chapter_num,
+                        chapter.original_heading,
+                        chapter.volume_heading,
+                        chapter.section_kind,
+                    )
+                    for chapter in book.chapters
+                ),
             )
             conn.executemany(
                 "INSERT INTO source_paragraphs (chapter_num, seq, text, is_scene_break) "
                 "VALUES (?, ?, ?, ?)",
-                ((chapter.chapter_num, paragraph.seq, paragraph.text, paragraph.is_scene_break)
-                 for chapter in book.chapters for paragraph in chapter.paragraphs),
+                (
+                    (chapter.chapter_num, paragraph.seq, paragraph.text, paragraph.is_scene_break)
+                    for chapter in book.chapters
+                    for paragraph in chapter.paragraphs
+                ),
             )
     return PrepareSummary(
-        paths.book_path, paths.workspace_dir, paths.db_path, probe.encoding, json.loads(report_json),
-        len(book.chapters), sum(len(chapter.paragraphs) for chapter in book.chapters),
-        sum(item.line_end - item.line_start + 1 for item in book.excluded), len(book.excluded),
-        book.excluded, book.retained_ambiguous, used_custom,
+        paths.book_path,
+        paths.workspace_dir,
+        paths.db_path,
+        probe.encoding,
+        json.loads(report_json),
+        len(book.chapters),
+        sum(len(chapter.paragraphs) for chapter in book.chapters),
+        sum(item.line_end - item.line_start + 1 for item in book.excluded),
+        len(book.excluded),
+        book.excluded,
+        book.retained_ambiguous,
+        used_custom,
     )

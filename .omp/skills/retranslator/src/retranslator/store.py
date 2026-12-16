@@ -74,13 +74,9 @@ def open_writer(db_path: Path) -> sqlite3.Connection:
         mode = conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
         assert mode.lower() == "delete", "journal_mode must be DELETE"
         conn.execute("PRAGMA synchronous=EXTRA")
-        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 3, (
-            "synchronous must be EXTRA"
-        )
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 3, "synchronous must be EXTRA"
         conn.execute("PRAGMA foreign_keys=ON")
-        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1, (
-            "foreign_keys must be ON"
-        )
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1, "foreign_keys must be ON"
         conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
         assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == SQLITE_BUSY_TIMEOUT_MS, (
             "busy_timeout must match SQLITE_BUSY_TIMEOUT_MS"
@@ -374,8 +370,7 @@ def load_calibration_samples(
         (model_id, role, limit),
     ).fetchall()
     return [
-        CalibrationSample(float(source_units), int(reported))
-        for source_units, reported in rows
+        CalibrationSample(float(source_units), int(reported)) for source_units, reported in rows
     ]
 
 
@@ -401,4 +396,3 @@ def update_book_budgets(
             f"UPDATE book_meta SET {', '.join(assignments)} WHERE id = 1",
             tuple(values),
         )
-

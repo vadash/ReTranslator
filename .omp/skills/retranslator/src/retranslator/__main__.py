@@ -120,7 +120,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "prepare":
-            summary = prepare_book(
+            prepare_summary = prepare_book(
                 args.book,
                 target_lang=args.to,
                 manual_encoding=args.encoding,
@@ -142,23 +142,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if args.output is not None
                     else DEFAULT_OUTPUT_BUDGET_TOKENS
                 ),
-
             )
-            print(summary.format_summary())
+            print(prepare_summary.format_summary())
             return 0
         if args.command == "translate":
-            summary = run_translation(
-                args.book, translation_model=args.translation_model,
-                cheap_model=args.cheap_model, target_lang=args.to,
+            run_summary = run_translation(
+                args.book,
+                translation_model=args.translation_model,
+                cheap_model=args.cheap_model,
+                target_lang=args.to,
                 no_review=args.no_review,
-                input_budget=(
-                    parse_token_budget(args.input) if args.input is not None else None
-                ),
+                input_budget=(parse_token_budget(args.input) if args.input is not None else None),
                 output_budget=(
                     parse_token_budget(args.output) if args.output is not None else None
                 ),
             )
-            print(summary.format_summary())
+            print(run_summary.format_summary())
             return 0
         if args.command == "status":
             status = get_status(args.book)
@@ -169,13 +168,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command == "export":
             result = export_book(args.book)
-            print(
-                f"Exported {result.chapter_count} chapters to {result.txt_path}"
-            )
-            print(
-                f"Wrote {result.glossary_entry_count} glossary entries "
-                f"to {result.glossary_path}"
-            )
+            print(f"Exported {result.chapter_count} chapters to {result.txt_path}")
+            print(f"Wrote {result.glossary_entry_count} glossary entries to {result.glossary_path}")
             return 0
         parser.error(f"Unknown command: {args.command}")
     # CLI boundary converts any command failure into a clear non-zero exit.

@@ -107,9 +107,7 @@ def test_load_glossary_overrides_returns_empty_when_file_is_absent(tmp_path):
 
 def test_load_glossary_overrides_parses_headerless_and_optional_header(tmp_path):
     headerless = tmp_path / "headerless.tsv"
-    headerless.write_text(
-        "Alice\tАлиса\tcharacter\tmain\nBob\tБоб\n", encoding="utf-8"
-    )
+    headerless.write_text("Alice\tАлиса\tcharacter\tmain\nBob\tБоб\n", encoding="utf-8")
     with_header = tmp_path / "with_header.tsv"
     with_header.write_bytes(
         "\ufeffsource\ttarget\ttype\tnotes\r\nAlice\tАлиса\tcharacter\tmain\r\nBob\tБоб\r\n".encode()
@@ -421,9 +419,7 @@ def test_export_writes_utf8_text_in_chapter_order_and_skips_unpublished(tmp_path
         paths,
         1,
         translated_heading="Глава 1",
-        final_prose=json.dumps(
-            ["Первый абзац.", "Второй абзац."], ensure_ascii=False
-        ),
+        final_prose=json.dumps(["Первый абзац.", "Второй абзац."], ensure_ascii=False),
         translation_status="translated",
         proofread_status="completed",
     )
@@ -442,9 +438,7 @@ def test_export_writes_utf8_text_in_chapter_order_and_skips_unpublished(tmp_path
     assert result.glossary_path == paths.glossary_path
     assert result.chapter_count == 2
     assert result.glossary_entry_count == 0
-    expected = (
-        "Глава 1\n\nПервый абзац.\n\nВторой абзац.\n\nТретий абзац.\n"
-    )
+    expected = "Глава 1\n\nПервый абзац.\n\nВторой абзац.\n\nТретий абзац.\n"
     raw = result.txt_path.read_bytes()
     assert not raw.startswith(b"\xef\xbb\xbf")
     assert b"\r\n" not in raw
@@ -505,9 +499,7 @@ def test_export_merges_aliases_and_overrides_and_restores_db_entries(tmp_path):
     )
     db_bytes = paths.db_path.read_bytes()
     paths.overrides_path.write_text(
-        "alice\tАлиса-2\tcharacter\toverride\n"
-        "NewTerm\tНовый\n"
-        "Paris\tПариж-2\tplace\tcapital\n",
+        "alice\tАлиса-2\tcharacter\toverride\nNewTerm\tНовый\nParis\tПариж-2\tplace\tcapital\n",
         encoding="utf-8",
     )
 
@@ -524,13 +516,9 @@ def test_export_merges_aliases_and_overrides_and_restores_db_entries(tmp_path):
     assert by_key["liz"] == ["Liz", "Лиз", "other", ""]
     assert result.glossary_entry_count == 5
 
-    paths.overrides_path.write_text(
-        "Paris\tПариж-2\tplace\tcapital\n", encoding="utf-8"
-    )
+    paths.overrides_path.write_text("Paris\tПариж-2\tplace\tcapital\n", encoding="utf-8")
     second = export.export_book(book)
-    second_rows = {
-        row[0].casefold(): row for row in _read_tsv_rows(second.glossary_path)
-    }
+    second_rows = {row[0].casefold(): row for row in _read_tsv_rows(second.glossary_path)}
     assert len(second_rows) == 4
     assert second_rows["alice"] == ["Alice", "Алиса", "character", "main"]
     assert "newterm" not in second_rows
@@ -538,9 +526,7 @@ def test_export_merges_aliases_and_overrides_and_restores_db_entries(tmp_path):
 
     paths.overrides_path.unlink()
     third = export.export_book(book)
-    third_rows = {
-        row[0].casefold(): row for row in _read_tsv_rows(third.glossary_path)
-    }
+    third_rows = {row[0].casefold(): row for row in _read_tsv_rows(third.glossary_path)}
     assert len(third_rows) == 4
     assert third_rows["paris"] == ["Paris", "Париж", "place", ""]
     assert third.glossary_entry_count == 4
@@ -815,13 +801,9 @@ def test_cli_prepare_status_export_end_to_end_from_external_working_directory(tm
     output_txt = books_dir / "novel.de.txt"
     assert output_txt.is_file()
     output_text = output_txt.read_text(encoding="utf-8")
-    assert output_text == (
-        "Kapitel 1\n\nErster Absatz.\n\nKapitel 2\n\nZweiter Absatz.\n"
-    )
+    assert output_text == ("Kapitel 1\n\nErster Absatz.\n\nKapitel 2\n\nZweiter Absatz.\n")
     assert list(books_dir.joinpath("novel.retranslator").rglob("*.tmp")) == []
-    assert _read_tsv_rows(paths.glossary_path) == [
-        ["Alice", "Алиса-2", "character", "override"]
-    ]
+    assert _read_tsv_rows(paths.glossary_path) == [["Alice", "Алиса-2", "character", "override"]]
     assert book.read_bytes() == source_bytes
 
 

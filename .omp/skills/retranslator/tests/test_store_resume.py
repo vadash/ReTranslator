@@ -23,9 +23,7 @@ def populated(database):
     conn, db_path = database
     with store.write_transaction(conn):
         conn.execute("INSERT INTO book_meta (id) VALUES (1)")
-        conn.execute(
-            "INSERT INTO chapters (chapter_num, original_heading) VALUES (1, 'Глава 1')"
-        )
+        conn.execute("INSERT INTO chapters (chapter_num, original_heading) VALUES (1, 'Глава 1')")
         conn.execute(
             "INSERT INTO glossary (entity_id, type, source, target) "
             "VALUES (1, 'character', 'Alice', 'Алиса')"
@@ -162,9 +160,7 @@ def test_schema_preserves_all_book_configuration_and_memory_fields(database):
         ),
     ],
 )
-def test_memory_and_calibration_queries_have_required_indexes(
-    database, table, columns, descending
-):
+def test_memory_and_calibration_queries_have_required_indexes(database, table, columns, descending):
     conn, _ = database
     indexes = []
     for index in conn.execute(f'PRAGMA index_list("{table}")'):
@@ -312,7 +308,9 @@ def test_chapter_and_entity_references_cannot_dangle(populated, sql):
 def test_canonical_terms_aliases_and_source_identities_are_unique(populated, sql):
     conn, _ = populated
     with store.write_transaction(conn):
-        conn.execute("INSERT INTO glossary_aliases (source_alias, target_alias) VALUES ('Al', 'Эл')")
+        conn.execute(
+            "INSERT INTO glossary_aliases (source_alias, target_alias) VALUES ('Al', 'Эл')"
+        )
         conn.execute("INSERT INTO source_paragraphs (chapter_num, seq, text) VALUES (1, 1, 'Text')")
         conn.execute("INSERT INTO chapter_entities (chapter_num, entity_id) VALUES (1, 1)")
     with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"), store.write_transaction(conn):
@@ -326,14 +324,16 @@ def test_alias_mapping_can_precede_entity_identity_reveal(populated):
             "INSERT INTO glossary_aliases (source_alias, target_alias, origin) "
             "VALUES ('The Witch', 'Ведьма', 'seed')"
         )
-    assert conn.execute(
-        "SELECT entity_id, link_chapter_num FROM glossary_aliases"
-    ).fetchone() == (None, None)
+    assert conn.execute("SELECT entity_id, link_chapter_num FROM glossary_aliases").fetchone() == (
+        None,
+        None,
+    )
     with store.write_transaction(conn):
         conn.execute("UPDATE glossary_aliases SET entity_id = 1, link_chapter_num = 0")
-    assert conn.execute(
-        "SELECT entity_id, link_chapter_num FROM glossary_aliases"
-    ).fetchone() == (1, 0)
+    assert conn.execute("SELECT entity_id, link_chapter_num FROM glossary_aliases").fetchone() == (
+        1,
+        0,
+    )
 
 
 def test_write_transaction_commits_and_rolls_back_atomically(database):

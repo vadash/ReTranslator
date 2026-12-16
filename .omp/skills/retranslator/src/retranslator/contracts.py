@@ -31,7 +31,9 @@ class SchemaCache:
             raise RuntimeError("Schema cache is closed")
         if model not in self._paths:
             path = Path(self._directory.name) / f"schema-{len(self._paths)}.json"
-            path.write_text(json.dumps(model.model_json_schema(), ensure_ascii=False), encoding="utf-8")
+            path.write_text(
+                json.dumps(model.model_json_schema(), ensure_ascii=False), encoding="utf-8"
+            )
             self._paths[model] = path
         return self._paths[model]
 

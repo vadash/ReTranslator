@@ -61,7 +61,7 @@ def parse_draft_output(raw_text: str, *, expect_heading: bool) -> tuple[str | No
     if expect_heading:
         heading = paragraphs.pop(0)
         if heading.startswith("<chapter_heading>") and heading.endswith("</chapter_heading>"):
-            heading = heading[len("<chapter_heading>"):-len("</chapter_heading>")].strip()
+            heading = heading[len("<chapter_heading>") : -len("</chapter_heading>")].strip()
         if not heading:
             raise DraftFormatError("Translated heading is empty")
         if not paragraphs:
@@ -80,8 +80,11 @@ def get_draft_prompt_resource(target_lang: str) -> Traversable:
 
 
 def build_draft_user_payload(
-    *, target_lang: str, source_paragraphs: Sequence[SourceParagraph],
-    original_heading: str | None = None, is_first_section: bool = True,
+    *,
+    target_lang: str,
+    source_paragraphs: Sequence[SourceParagraph],
+    original_heading: str | None = None,
+    is_first_section: bool = True,
     preceding_draft_paragraphs: Sequence[str] = (),
     previous_translation_paragraphs: Sequence[str] = (),
 ) -> str:
@@ -99,30 +102,42 @@ def build_draft_user_payload(
     heading = (original_heading or "").strip()
     if is_first_section and heading:
         ElementTree.SubElement(source, "chapter_heading").text = heading
-    for paragraph in source_paragraphs:
-        ElementTree.SubElement(source, "paragraph").text = paragraph.text
+    for source_paragraph in source_paragraphs:
+        ElementTree.SubElement(source, "paragraph").text = source_paragraph.text
+
     ElementTree.indent(root)
     return ElementTree.tostring(root, encoding="unicode")
 
 
 def draft_section(
-    *, client: OmpClient, model_selector: str, target_lang: str,
-    source_paragraphs: Sequence[SourceParagraph], original_heading: str | None = None,
-    is_first_section: bool = True, preceding_draft_paragraphs: Sequence[str] = (),
-    previous_translation_paragraphs: Sequence[str] = (), stage: str = "draft",
+    *,
+    client: OmpClient,
+    model_selector: str,
+    target_lang: str,
+    source_paragraphs: Sequence[SourceParagraph],
+    original_heading: str | None = None,
+    is_first_section: bool = True,
+    preceding_draft_paragraphs: Sequence[str] = (),
+    previous_translation_paragraphs: Sequence[str] = (),
+    stage: str = "draft",
 ) -> DraftResult:
     payload = build_draft_user_payload(
-        target_lang=target_lang, source_paragraphs=source_paragraphs,
-        original_heading=original_heading, is_first_section=is_first_section,
+        target_lang=target_lang,
+        source_paragraphs=source_paragraphs,
+        original_heading=original_heading,
+        is_first_section=is_first_section,
         preceding_draft_paragraphs=preceding_draft_paragraphs,
         previous_translation_paragraphs=previous_translation_paragraphs,
     )
     with as_file(get_draft_prompt_resource(target_lang)) as prompt_path:
         result = client.call_prose(
-            model_selector=model_selector, system_prompt_path=prompt_path,
-            user_prompt=payload, stage=stage,
+            model_selector=model_selector,
+            system_prompt_path=prompt_path,
+            user_prompt=payload,
+            stage=stage,
         )
     heading, paragraphs = parse_draft_output(
-        result.text, expect_heading=is_first_section and bool((original_heading or "").strip()),
+        result.text,
+        expect_heading=is_first_section and bool((original_heading or "").strip()),
     )
     return DraftResult(heading, paragraphs, result.output_tokens, result.attempts)

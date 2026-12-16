@@ -18,10 +18,12 @@ MODEL = "opencode-go/deepseek-v4.1-flash:high"
 
 def make_book(tmp_path, count=1, paragraphs=("abcdefghij",)):
     book = tmp_path / "novel.txt"
-    book.write_text("\n\n".join(
-        f"Chapter {number}\n\n" + "\n\n".join(paragraphs)
-        for number in range(1, count + 1)
-    ), encoding="utf-8")
+    book.write_text(
+        "\n\n".join(
+            f"Chapter {number}\n\n" + "\n\n".join(paragraphs) for number in range(1, count + 1)
+        ),
+        encoding="utf-8",
+    )
     prepare_book(book, manual_encoding="utf-8", translation_model=MODEL)
     return store.WorkspacePaths.for_book(book)
 
@@ -37,11 +39,19 @@ def execute(paths, sql, params=()):
         conn.execute(sql, params)
 
 
-def stream(text, *, data=None, wrong_identity=False,
-           provider="opencode-go", model="deepseek-v4.1-flash",
-           stop_reason=None, output_tokens=12):
+def stream(
+    text,
+    *,
+    data=None,
+    wrong_identity=False,
+    provider="opencode-go",
+    model="deepseek-v4.1-flash",
+    stop_reason=None,
+    output_tokens=12,
+):
     message = {
-        "role": "assistant", "provider": "wrong" if wrong_identity else provider,
+        "role": "assistant",
+        "provider": "wrong" if wrong_identity else provider,
         "model": model,
         "stopReason": stop_reason or ("toolUse" if data is not None else "stop"),
         "content": [{"type": "text", "text": text}],
@@ -50,16 +60,31 @@ def stream(text, *, data=None, wrong_identity=False,
         message["usage"] = {"output": output_tokens}
     events = [{"type": "message_end", "message": message}]
     if data is not None:
-        events.append({"type": "tool_execution_end", "toolName": "yield", "isError": False,
-                       "result": {"details": {"status": "success", "data": data}}})
+        events.append(
+            {
+                "type": "tool_execution_end",
+                "toolName": "yield",
+                "isError": False,
+                "result": {"details": {"status": "success", "data": data}},
+            }
+        )
     events.append({"type": "agent_end", "isTerminal": True})
     return "\n".join(json.dumps(event, ensure_ascii=False) for event in events).encode()
 
 
 class RecordedWorker:
-    def __init__(self, paths, *, texts=None, invalid_alignments=0, wrong_identity=False,
-                 malformed_drafts=0, truncated_drafts=None, alignment_truncations=0,
-                 output_tokens=12):
+    def __init__(
+        self,
+        paths,
+        *,
+        texts=None,
+        invalid_alignments=0,
+        wrong_identity=False,
+        malformed_drafts=0,
+        truncated_drafts=None,
+        alignment_truncations=0,
+        output_tokens=12,
+    ):
         self.paths = paths
         self.texts = iter(texts) if texts is not None else None
         self.invalid_alignments = invalid_alignments
@@ -87,28 +112,39 @@ class RecordedWorker:
         self.models.append(model_selector)
         provider, _, model_part = model_selector.partition("/")
         model_name = model_part.split(":", 1)[0]
-        self.prompts.append(Path(argv[argv.index("--system-prompt") + 1]).read_text(encoding="utf-8"))
+        self.prompts.append(
+            Path(argv[argv.index("--system-prompt") + 1]).read_text(encoding="utf-8")
+        )
         if "--output-schema" in argv:
             self.alignment_calls += 1
             self.schema_paths.append(argv[argv.index("--output-schema") + 1])
             if self.alignment_truncations:
                 self.alignment_truncations -= 1
                 output = stream(
-                    "", provider=provider, model=model_name,
-                    stop_reason="length", output_tokens=self.output_tokens,
+                    "",
+                    provider=provider,
+                    model=model_name,
+                    stop_reason="length",
+                    output_tokens=self.output_tokens,
                 )
                 return subprocess.CompletedProcess(argv, 0, output, b"")
             source = root.findall("./source_paragraphs/paragraph")
             target = root.findall("./target_paragraphs/paragraph")
-            rows = [{"source_seq": i, "target_seqs": [min(i, len(target))]}
-                    for i in range(1, len(source) + 1)]
+            rows = [
+                {"source_seq": i, "target_seqs": [min(i, len(target))]}
+                for i in range(1, len(source) + 1)
+            ]
             missing_quotes = []
             if self.invalid_alignments:
                 self.invalid_alignments -= 1
                 missing_quotes = [source[-1].text]
-            output = stream("", data={"alignments": rows, "missing_source_quotes": missing_quotes},
-                            provider=provider, model=model_name,
-                            output_tokens=self.output_tokens)
+            output = stream(
+                "",
+                data={"alignments": rows, "missing_source_quotes": missing_quotes},
+                provider=provider,
+                model=model_name,
+                output_tokens=self.output_tokens,
+            )
         else:
             source = root.findall("./source/paragraph")
             key = tuple(item.text for item in source)
@@ -116,22 +152,32 @@ class RecordedWorker:
             if self.truncated_drafts.get(key, 0) > 0:
                 self.truncated_drafts[key] -= 1
                 output = stream(
-                    "", wrong_identity=self.wrong_identity, provider=provider,
-                    model=model_name, stop_reason="length",
+                    "",
+                    wrong_identity=self.wrong_identity,
+                    provider=provider,
+                    model=model_name,
+                    stop_reason="length",
                     output_tokens=self.output_tokens,
                 )
                 return subprocess.CompletedProcess(argv, 0, output, b"")
             heading = root.find("./source/chapter_heading")
-            text = next(self.texts) if self.texts is not None else "\n\n".join(
-                "Перевод " + (item.text or "") for item in source)
+            text = (
+                next(self.texts)
+                if self.texts is not None
+                else "\n\n".join("Перевод " + (item.text or "") for item in source)
+            )
             if heading is not None:
                 text = "<chapter_heading>Глава</chapter_heading>\n\n" + text
             if self.malformed_drafts:
                 self.malformed_drafts -= 1
                 text = "[C1_P1] marked prose"
-            output = stream(text, wrong_identity=self.wrong_identity,
-                            provider=provider, model=model_name,
-                            output_tokens=self.output_tokens)
+            output = stream(
+                text,
+                wrong_identity=self.wrong_identity,
+                provider=provider,
+                model=model_name,
+                output_tokens=self.output_tokens,
+            )
         return subprocess.CompletedProcess(argv, 0, output, b"")
 
 
@@ -147,8 +193,11 @@ def test_checkpoint_and_optional_publication(tmp_path, no_review):
     from retranslator.runner import run_translation
 
     paths = make_book(tmp_path, count=2)
-    execute(paths, "UPDATE book_meta SET last_error_stage = 'draft', "
-                   "last_error_message = 'old failure', last_error_log_path = 'logs/old.log'")
+    execute(
+        paths,
+        "UPDATE book_meta SET last_error_stage = 'draft', "
+        "last_error_message = 'old failure', last_error_log_path = 'logs/old.log'",
+    )
     worker = RecordedWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
         result = run_translation(paths.book_path, no_review=no_review, client=client)
@@ -156,10 +205,15 @@ def test_checkpoint_and_optional_publication(tmp_path, no_review):
     meta = read_row(paths, "book_meta")
     assert json.loads(chapter["draft_prose"]) == ["Перевод abcdefghij"]
     assert json.loads(chapter["draft_alignment"]) == {
-        "alignments": [{"source_seq": 1, "target_seqs": [1]}], "missing_source_quotes": []}
+        "alignments": [{"source_seq": 1, "target_seqs": [1]}],
+        "missing_source_quotes": [],
+    }
     assert chapter["translated_heading"] == "Глава"
     assert (chapter["translation_status"], chapter["proofread_status"], chapter["needs_regen"]) == (
-        "translated", "pending", 0)
+        "translated",
+        "pending",
+        0,
+    )
     assert chapter["final_prose"] == (chapter["draft_prose"] if no_review else None)
     assert chapter["final_alignment"] == (chapter["draft_alignment"] if no_review else None)
     assert meta["content_version"] == (2 if no_review else 0)
@@ -176,7 +230,9 @@ def test_checkpoint_and_optional_publication(tmp_path, no_review):
     assert len(worker.schema_paths) == 2
     assert len(set(worker.schema_paths)) == 1
     if no_review:
-        assert "Глава\n\nПеревод abcdefghij" in paths.output_txt_path("ru").read_text(encoding="utf-8")
+        assert "Глава\n\nПеревод abcdefghij" in paths.output_txt_path("ru").read_text(
+            encoding="utf-8"
+        )
         assert paths.glossary_path.read_text(encoding="utf-8") == ""
         assert meta["overrides_sha256"] == store.compute_overrides_sha256(paths.overrides_path)
     else:
@@ -192,8 +248,11 @@ def test_only_offending_section_retried_and_exhaustion_halts(tmp_path, failures)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
         if failures == 3:
             with pytest.raises(RunnerHaltError) as caught:
-                run_translation(paths.book_path, client=client,
-                                sectioner=lambda source: [[source[0]], [source[1]]])
+                run_translation(
+                    paths.book_path,
+                    client=client,
+                    sectioner=lambda source: [[source[0]], [source[1]]],
+                )
             assert caught.value.stage == "alignment"
             meta = read_row(paths, "book_meta")
             assert meta["run_state"] == "halted"
@@ -205,12 +264,15 @@ def test_only_offending_section_retried_and_exhaustion_halts(tmp_path, failures)
             assert chapter["translation_status"] == "pending"
             assert meta["content_version"] == 0
         else:
-            result = run_translation(paths.book_path, client=client,
-                                     sectioner=lambda source: [[source[0]], [source[1]]])
+            result = run_translation(
+                paths.book_path, client=client, sectioner=lambda source: [[source[0]], [source[1]]]
+            )
             assert result.chapters_translated == 1
             chapter = read_row(paths, "chapters")
             assert json.loads(chapter["draft_prose"]) == [
-                "Перевод abcdefghij", "Перевод klmnopqrst"]
+                "Перевод abcdefghij",
+                "Перевод klmnopqrst",
+            ]
     assert worker.drafts == {("abcdefghij",): 1, ("klmnopqrst",): 3}
     second_payload = worker.payloads[1]
     assert second_payload.find("./source/chapter_heading") is None
@@ -276,20 +338,29 @@ def review_rows(paths):
         conn.row_factory = sqlite3.Row
         return conn.execute(
             "SELECT chapter_num, para_seq, issue_type, severity, source_stage, status, reason "
-            "FROM review_queue ORDER BY issue_id").fetchall()
+            "FROM review_queue ORDER BY issue_id"
+        ).fetchall()
 
 
-def insert_committed_chapter(paths, chapter_num, *, origin="generated",
-                             source_text="abcdefghij", final_paras=("abcdefghij",)):
+def insert_committed_chapter(
+    paths, chapter_num, *, origin="generated", source_text="abcdefghij", final_paras=("abcdefghij",)
+):
     with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
         conn.execute(
             "INSERT INTO chapters (chapter_num, original_heading, origin, "
             "translation_status, final_prose) VALUES (?, ?, ?, 'translated', ?)",
-            (chapter_num, f"Chapter {chapter_num}", origin,
-             json.dumps(final_paras, ensure_ascii=False)))
+            (
+                chapter_num,
+                f"Chapter {chapter_num}",
+                origin,
+                json.dumps(final_paras, ensure_ascii=False),
+            ),
+        )
         conn.execute(
             "INSERT INTO source_paragraphs (chapter_num, seq, text, is_scene_break) "
-            "VALUES (?, 1, ?, 0)", (chapter_num, source_text))
+            "VALUES (?, 1, ?, 0)",
+            (chapter_num, source_text),
+        )
 
 
 def empty_workspace(tmp_path):
@@ -312,26 +383,38 @@ def test_evaluate_char_ratio_ignores_seed_and_requires_three_baselines(tmp_path)
 
     paths = empty_workspace(tmp_path)
     for chapter_num in (1, 2, 3):
-        insert_committed_chapter(paths, chapter_num, origin="seed",
-                                 source_text="a" * 10, final_paras=["b" * 100])
+        insert_committed_chapter(
+            paths, chapter_num, origin="seed", source_text="a" * 10, final_paras=["b" * 100]
+        )
     with closing(store.open_readonly(paths.db_path)) as conn, store.read_transaction(conn):
-        assert evaluate_char_ratio_diagnostic(
-            conn, chapter_num=7, source_texts=["abcdefghij"], target_texts=["x" * 18]) is None
+        assert (
+            evaluate_char_ratio_diagnostic(
+                conn, chapter_num=7, source_texts=["abcdefghij"], target_texts=["x" * 18]
+            )
+            is None
+        )
 
     for chapter_num in (4, 5):
         insert_committed_chapter(paths, chapter_num)
     with closing(store.open_readonly(paths.db_path)) as conn, store.read_transaction(conn):
-        assert evaluate_char_ratio_diagnostic(
-            conn, chapter_num=7, source_texts=["abcdefghij"], target_texts=["x" * 18]) is None
+        assert (
+            evaluate_char_ratio_diagnostic(
+                conn, chapter_num=7, source_texts=["abcdefghij"], target_texts=["x" * 18]
+            )
+            is None
+        )
 
     insert_committed_chapter(paths, 6)
     with closing(store.open_readonly(paths.db_path)) as conn, store.read_transaction(conn):
         high = evaluate_char_ratio_diagnostic(
-            conn, chapter_num=7, source_texts=["abcdefghij"], target_texts=["x" * 18])
+            conn, chapter_num=7, source_texts=["abcdefghij"], target_texts=["x" * 18]
+        )
         low = evaluate_char_ratio_diagnostic(
-            conn, chapter_num=7, source_texts=["abcdefghij"], target_texts=["xxxxx"])
+            conn, chapter_num=7, source_texts=["abcdefghij"], target_texts=["xxxxx"]
+        )
         in_range = evaluate_char_ratio_diagnostic(
-            conn, chapter_num=7, source_texts=["abcdefghij"], target_texts=["abcdefghijkl"])
+            conn, chapter_num=7, source_texts=["abcdefghij"], target_texts=["abcdefghijkl"]
+        )
     assert high is not None and high.ratio == pytest.approx(1.8)
     assert high.baseline_median == pytest.approx(1.0)
     assert high.relative_ratio == pytest.approx(1.8)
@@ -344,27 +427,30 @@ def test_evaluate_char_ratio_caps_baseline_to_latest_twenty_generated_chapters(t
 
     paths = empty_workspace(tmp_path)
     for chapter_num in range(1, 22):
-        insert_committed_chapter(paths, chapter_num, source_text="a" * 10,
-                                 final_paras=["b" * 100])
+        insert_committed_chapter(paths, chapter_num, source_text="a" * 10, final_paras=["b" * 100])
     for chapter_num in range(22, 42):
         insert_committed_chapter(paths, chapter_num)
     with closing(store.open_readonly(paths.db_path)) as conn, store.read_transaction(conn):
         diagnostic = evaluate_char_ratio_diagnostic(
-            conn, chapter_num=42, source_texts=["abcdefghij"], target_texts=["x" * 18])
+            conn, chapter_num=42, source_texts=["abcdefghij"], target_texts=["x" * 18]
+        )
     assert diagnostic is not None
     assert diagnostic.baseline_median == pytest.approx(1.0)
     assert diagnostic.relative_ratio == pytest.approx(1.8)
 
 
-@pytest.mark.parametrize(("fourth_target", "expected_rows"),
-                         [("x" * 18, 1), ("xxxxx", 1), ("abcdefghijkl", 0)])
+@pytest.mark.parametrize(
+    ("fourth_target", "expected_rows"), [("x" * 18, 1), ("xxxxx", 1), ("abcdefghijkl", 0)]
+)
 def test_advisory_char_ratio_logged_without_blocking_publication(
-        tmp_path, fourth_target, expected_rows):
+    tmp_path, fourth_target, expected_rows
+):
     from retranslator.runner import run_translation
 
     paths = make_book(tmp_path, count=4)
-    worker = RecordedWorker(paths, texts=iter(
-        ["abcdefghij", "abcdefghij", "abcdefghij", fourth_target]))
+    worker = RecordedWorker(
+        paths, texts=iter(["abcdefghij", "abcdefghij", "abcdefghij", fourth_target])
+    )
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
         result = run_translation(paths.book_path, client=client, no_review=True)
     rows = review_rows(paths)
@@ -379,8 +465,7 @@ def test_advisory_char_ratio_logged_without_blocking_publication(
     assert len(rows) == expected_rows
     if expected_rows:
         row = rows[0]
-        assert tuple(row)[:6] == (
-            4, None, "char_ratio_outlier", "advisory", "diagnostic", "open")
+        assert tuple(row)[:6] == (4, None, "char_ratio_outlier", "advisory", "diagnostic", "open")
         assert row["reason"]
 
 
@@ -427,19 +512,26 @@ def test_tx1_default_mode_does_not_write_char_ratio_diagnostic(tmp_path):
     from retranslator.runner import translate_chapter
 
     paths = make_book(tmp_path, count=4)
-    worker = RecordedWorker(paths, texts=iter(
-        ["abcdefghij", "abcdefghij", "abcdefghij", "x" * 30]))
+    worker = RecordedWorker(paths, texts=iter(["abcdefghij", "abcdefghij", "abcdefghij", "x" * 30]))
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
         for chapter_num in range(1, 4):
             translate_chapter(
-                paths, chapter_num=chapter_num, client=client,
-                translation_model=MODEL, cheap_model=MODEL,
-                target_lang="ru", no_review=True,
+                paths,
+                chapter_num=chapter_num,
+                client=client,
+                translation_model=MODEL,
+                cheap_model=MODEL,
+                target_lang="ru",
+                no_review=True,
             )
         result = translate_chapter(
-            paths, chapter_num=4, client=client,
-            translation_model=MODEL, cheap_model=MODEL,
-            target_lang="ru", no_review=False,
+            paths,
+            chapter_num=4,
+            client=client,
+            translation_model=MODEL,
+            cheap_model=MODEL,
+            target_lang="ru",
+            no_review=False,
         )
     assert result.diagnostic is None
     assert review_rows(paths) == []
@@ -478,16 +570,18 @@ def test_translate_uses_cheap_model_for_alignment_and_persists_settings(tmp_path
     worker = RecordedWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
         run_translation(
-            paths.book_path, translation_model="provider/draft-model:high",
-            cheap_model="provider/cheap-model:low", client=client)
+            paths.book_path,
+            translation_model="provider/draft-model:high",
+            cheap_model="provider/cheap-model:low",
+            client=client,
+        )
     meta = read_row(paths, "book_meta")
     assert worker.models == ["provider/draft-model:high", "provider/cheap-model:low"]
     assert meta["translation_model"] == "provider/draft-model:high"
     assert meta["cheap_model"] == "provider/cheap-model:low"
 
 
-def test_cli_translate_new_book_checkpoints_and_defaults_cheap_model(
-        tmp_path, monkeypatch, capsys):
+def test_cli_translate_new_book_checkpoints_and_defaults_cheap_model(tmp_path, monkeypatch, capsys):
     book = tmp_path / "story.txt"
     book.write_text("Chapter 1\n\nabcdefghij\n", encoding="utf-8")
     paths = store.WorkspacePaths.for_book(book)
@@ -507,15 +601,22 @@ def test_cli_translate_new_book_checkpoints_and_defaults_cheap_model(
     assert not paths.output_txt_path("ru").exists()
 
 
-def test_cli_translate_no_review_publishes_and_logs_advisory(
-        tmp_path, monkeypatch, capsys):
+def test_cli_translate_no_review_publishes_and_logs_advisory(tmp_path, monkeypatch, capsys):
     paths = make_book(tmp_path, count=4)
-    worker = RecordedWorker(paths, texts=iter(
-        ["abcdefghij", "abcdefghij", "abcdefghij", "x" * 18]))
+    worker = RecordedWorker(paths, texts=iter(["abcdefghij", "abcdefghij", "abcdefghij", "x" * 18]))
     install_worker(monkeypatch, worker)
-    assert main([
-        "translate", str(paths.book_path), "--translation-model", MODEL, "--no-review",
-    ]) == 0
+    assert (
+        main(
+            [
+                "translate",
+                str(paths.book_path),
+                "--translation-model",
+                MODEL,
+                "--no-review",
+            ]
+        )
+        == 0
+    )
     out = capsys.readouterr().out
     meta = read_row(paths, "book_meta")
     rows = review_rows(paths)
@@ -534,10 +635,20 @@ def test_cli_translate_to_english_uses_generic_prompt(tmp_path, monkeypatch):
     paths = make_book(tmp_path, count=1)
     worker = RecordedWorker(paths)
     install_worker(monkeypatch, worker)
-    assert main([
-        "translate", str(paths.book_path), "--translation-model", MODEL,
-        "--to", "en", "--no-review",
-    ]) == 0
+    assert (
+        main(
+            [
+                "translate",
+                str(paths.book_path),
+                "--translation-model",
+                MODEL,
+                "--to",
+                "en",
+                "--no-review",
+            ]
+        )
+        == 0
+    )
     assert "Literary translation" in worker.prompts[0]
     assert "Литературный перевод" not in worker.prompts[0]
     assert paths.output_txt_path("en").exists()
@@ -549,8 +660,7 @@ def test_cli_translate_to_english_uses_generic_prompt(tmp_path, monkeypatch):
 def test_cli_translate_preserves_saved_target_lang_when_to_omitted(tmp_path, monkeypatch):
     book = tmp_path / "story.txt"
     book.write_text("Chapter 1\n\nabcdefghij\n", encoding="utf-8")
-    prepare_book(book, manual_encoding="utf-8", target_lang="de",
-                 translation_model=MODEL)
+    prepare_book(book, manual_encoding="utf-8", target_lang="de", translation_model=MODEL)
     paths = store.WorkspacePaths.for_book(book)
     install_worker(monkeypatch, RecordedWorker(paths))
     assert main(["translate", str(book), "--translation-model", MODEL, "--no-review"]) == 0
@@ -579,8 +689,9 @@ def make_custom_book(tmp_path, chapters, *, output_budget=16_000, name="novel.tx
         ),
         encoding="utf-8",
     )
-    prepare_book(book, manual_encoding="utf-8", translation_model=MODEL,
-                 output_budget=output_budget)
+    prepare_book(
+        book, manual_encoding="utf-8", translation_model=MODEL, output_budget=output_budget
+    )
     return store.WorkspacePaths.for_book(book)
 
 
@@ -589,8 +700,7 @@ def cjk_chapter(offset, *, count=12, chars=100):
 
 
 def draft_payloads(worker):
-    return [payload for payload in worker.payloads
-            if payload.tag == "translation_request"]
+    return [payload for payload in worker.payloads if payload.tag == "translation_request"]
 
 
 def calibration_rows(paths):
@@ -679,12 +789,18 @@ def test_calibration_samples_isolated_by_model_and_role(tmp_path):
     with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
         for _ in range(3):
             store.record_calibration_sample(
-                conn, model_id="other/model", role="draft",
-                source_units=1.0, reported_output_tokens=100,
+                conn,
+                model_id="other/model",
+                role="draft",
+                source_units=1.0,
+                reported_output_tokens=100,
             )
             store.record_calibration_sample(
-                conn, model_id=MODEL, role="edit",
-                source_units=1.0, reported_output_tokens=100,
+                conn,
+                model_id=MODEL,
+                role="edit",
+                source_units=1.0,
+                reported_output_tokens=100,
             )
     worker = RecordedWorker(paths, output_tokens=24_000)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
@@ -838,9 +954,14 @@ def test_runner_falls_back_to_section_level_alignment_on_input_budget_overflow(t
     worker = RecordedWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
         result = translate_chapter(
-            paths, chapter_num=1, client=client,
-            translation_model=MODEL, cheap_model=MODEL, target_lang="ru",
-            no_review=False, alignment_input_budget=1,
+            paths,
+            chapter_num=1,
+            client=client,
+            translation_model=MODEL,
+            cheap_model=MODEL,
+            target_lang="ru",
+            no_review=False,
+            alignment_input_budget=1,
         )
 
     assert result.paragraph_count == 12
@@ -904,8 +1025,11 @@ def test_runner_observability_logs_sectioning_halving_and_fallback(tmp_path, cap
     with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
         for _ in range(3):
             store.record_calibration_sample(
-                conn, model_id=MODEL, role="draft",
-                source_units=10.0, reported_output_tokens=400,
+                conn,
+                model_id=MODEL,
+                role="draft",
+                source_units=10.0,
+                reported_output_tokens=400,
             )
     worker = RecordedWorker(
         paths,
@@ -925,7 +1049,13 @@ def test_runner_observability_logs_sectioning_halving_and_fallback(tmp_path, cap
     assert records
     for record in records:
         for key in (
-            "timestamp", "book_slug", "active_range", "chapter_num", "stage", "outcome", "reason",
+            "timestamp",
+            "book_slug",
+            "active_range",
+            "chapter_num",
+            "stage",
+            "outcome",
+            "reason",
         ):
             assert key in record
         assert record["book_slug"] == "novel"
@@ -946,9 +1076,7 @@ def test_runner_observability_logs_sectioning_halving_and_fallback(tmp_path, cap
     halved = next(record for record in records if record["outcome"] == "halved")
     assert halved["reason"] == "length"
     assert halved["paragraph_count"] == 3
-    fallback = next(
-        record for record in records if record["outcome"] == "section_level_fallback"
-    )
+    fallback = next(record for record in records if record["outcome"] == "section_level_fallback")
     assert fallback["reason"] == "truncation"
     assert fallback["section_count"] == 3
 

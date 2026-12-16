@@ -117,7 +117,14 @@ PAUSE_POLL_INTERVAL_SECONDS = 5
 
 SECTION_KINDS = ("chapter", "prologue", "epilogue", "extra", "logical_section")
 ENTITY_TYPES = (
-    "character", "place", "organization", "title", "ability", "item", "concept", "other",
+    "character",
+    "place",
+    "organization",
+    "title",
+    "ability",
+    "item",
+    "concept",
+    "other",
 )
 RUN_STATES = ("idle", "running", "paused", "halted", "waiting_quota")
 SAMPLE_STATUSES = ("none", "pending", "approved")
@@ -129,7 +136,12 @@ DIALOGUE_REGISTERS = ("ty", "vy", "plural", "mixed", "unknown")
 CONFLICT_STATUSES = ("open", "resolved")
 REVIEW_SEVERITIES = ("blocking", "advisory")
 REVIEW_STAGES = (
-    "structural", "alignment", "continuity", "surface", "repair_escalated", "diagnostic",
+    "structural",
+    "alignment",
+    "continuity",
+    "surface",
+    "repair_escalated",
+    "diagnostic",
 )
 REVIEW_STATUSES = ("open", "resolved")
 CALIBRATION_ROLES = ("draft", "edit")
