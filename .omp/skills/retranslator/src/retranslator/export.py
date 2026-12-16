@@ -243,6 +243,21 @@ def load_glossary_overrides(overrides_path: Path) -> list[GlossaryRow]:
     return rows
 
 
+def load_style_guide(style_path: Path) -> str:
+    path = Path(style_path)
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return ""
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        line_num = raw[: exc.start].count(b"\n") + 1
+        raise OverridesValidationError(
+            path, line_num, f"invalid UTF-8 encoding: {exc.reason}"
+        ) from exc
+
+
 def _connect_and_check(paths: store.WorkspacePaths) -> None:
     if not paths.db_path.is_file():
         raise FileNotFoundError(f"Prepared workspace database not found: {paths.db_path}")
@@ -417,6 +432,7 @@ def get_status(book_path: Path | str) -> BookStatus:
 def export_book(book_path: Path | str) -> ExportResult:
     paths = store.WorkspacePaths.for_book(book_path)
     _connect_and_check(paths)
+    load_style_guide(paths.style_path)
     with (
         closing(store.open_readonly(paths.db_path)) as conn,
         store.read_transaction(conn),
