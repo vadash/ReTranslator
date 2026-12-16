@@ -369,17 +369,48 @@ def _draft_section_with_retries(
 
 
 def _offending_section_indices(
-    sections: Sequence[_LiveSection],
+    sections: Sequence[_LiveSection | _EditSection],
     offending_source_seqs: set[int],
+    *,
+    fallback_all: bool = False,
 ) -> set[int]:
-    indices: set[int] = set()
-    offset = 0
-    for index, section in enumerate(sections):
-        end = offset + len(section.part)
-        if not offending_source_seqs.isdisjoint(range(offset + 1, end + 1)):
-            indices.add(index)
-        offset = end
+    indices = {
+        index
+        for index, section in enumerate(sections)
+        if any(paragraph.seq in offending_source_seqs for paragraph in section.part)
+    }
+    if not indices and fallback_all:
+        return set(range(len(sections)))
     return indices
+
+
+def _write_draft_checkpoint(
+    conn: sqlite3.Connection,
+    *,
+    chapter_num: int,
+    prose_json: str,
+    alignment_json: str,
+    heading: str | None,
+    translation_model: str,
+    live_sections: Sequence[_LiveSection],
+) -> None:
+    conn.execute(
+        "UPDATE chapters SET draft_prose = ?, draft_alignment = ?, "
+        "translated_heading = ?, translation_status = 'translated', "
+        "proofread_status = 'pending', needs_regen = 0 WHERE chapter_num = ?",
+        (prose_json, alignment_json, heading, chapter_num),
+    )
+    for section in live_sections:
+        source_units = estimate_paragraphs_units(section.part)
+        if source_units <= 0 or section.output_tokens is None or section.output_tokens <= 0:
+            continue
+        store.record_calibration_sample(
+            conn,
+            model_id=translation_model,
+            role="draft",
+            source_units=source_units,
+            reported_output_tokens=section.output_tokens,
+        )
 
 
 def translate_chapter(
@@ -721,27 +752,15 @@ def translate_chapter(
         if no_review:
             diagnostic = None
             with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
-                conn.execute(
-                    "UPDATE chapters SET draft_prose = ?, draft_alignment = ?, "
-                    "translated_heading = ?, translation_status = 'translated', "
-                    "proofread_status = 'pending', needs_regen = 0 WHERE chapter_num = ?",
-                    (prose_json, alignment_json, heading, chapter_num),
+                _write_draft_checkpoint(
+                    conn,
+                    chapter_num=chapter_num,
+                    prose_json=prose_json,
+                    alignment_json=alignment_json,
+                    heading=heading,
+                    translation_model=translation_model,
+                    live_sections=live_sections,
                 )
-                for section in live_sections:
-                    source_units = estimate_paragraphs_units(section.part)
-                    if (
-                        source_units <= 0
-                        or section.output_tokens is None
-                        or section.output_tokens <= 0
-                    ):
-                        continue
-                    store.record_calibration_sample(
-                        conn,
-                        model_id=translation_model,
-                        role="draft",
-                        source_units=source_units,
-                        reported_output_tokens=section.output_tokens,
-                    )
                 # Char-ratio diagnostics apply to final_prose commits only (never Tx 1 drafts).
                 diagnostic = evaluate_char_ratio_diagnostic(
                     conn,
@@ -801,23 +820,15 @@ def translate_chapter(
             )
             return ChapterRunResult(chapter_num, heading, len(assembled), published, diagnostic)
         with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
-            conn.execute(
-                "UPDATE chapters SET draft_prose = ?, draft_alignment = ?, "
-                "translated_heading = ?, translation_status = 'translated', "
-                "proofread_status = 'pending', needs_regen = 0 WHERE chapter_num = ?",
-                (prose_json, alignment_json, heading, chapter_num),
+            _write_draft_checkpoint(
+                conn,
+                chapter_num=chapter_num,
+                prose_json=prose_json,
+                alignment_json=alignment_json,
+                heading=heading,
+                translation_model=translation_model,
+                live_sections=live_sections,
             )
-            for section in live_sections:
-                source_units = estimate_paragraphs_units(section.part)
-                if source_units <= 0 or section.output_tokens is None or section.output_tokens <= 0:
-                    continue
-                store.record_calibration_sample(
-                    conn,
-                    model_id=translation_model,
-                    role="draft",
-                    source_units=source_units,
-                    reported_output_tokens=section.output_tokens,
-                )
             conn.execute(
                 "UPDATE book_meta SET last_error_stage = NULL, last_error_message = NULL, "
                 "last_error_log_path = NULL WHERE id = 1"
@@ -1024,14 +1035,10 @@ def translate_chapter(
                 )
             except AlignmentInvariantError as exc:
                 offending = set(exc.offending_source_seqs)
-                retry_indices = {
-                    section_index
-                    for section_index, edit_section in enumerate(edit_sections)
-                    if any(paragraph.seq in offending for paragraph in edit_section.part)
-                }
-                if not retry_indices:
-                    retry_indices = set(range(len(edit_sections)))
-                if not retry_indices or any(
+                retry_indices = _offending_section_indices(
+                    edit_sections, offending, fallback_all=True
+                )
+                if any(
                     edit_sections[section_index].attempts >= MAX_STRUCTURAL_ATTEMPTS
                     for section_index in retry_indices
                 ):
