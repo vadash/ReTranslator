@@ -127,20 +127,15 @@ def build_alignment_user_payload(
 
 
 def _normalize_section_slices(
-    section_slices: Sequence[SectionAlignmentSlice | tuple[Sequence[SourceParagraph], Sequence[str]]] | None,
+    section_slices: Sequence[SectionAlignmentSlice] | None,
     source_paragraphs: Sequence[SourceParagraph], target_paragraphs: Sequence[str],
 ) -> tuple[SectionAlignmentSlice, ...]:
     if not section_slices:
         return ()
-    normalized: list[SectionAlignmentSlice] = []
-    for item in section_slices:
-        if isinstance(item, SectionAlignmentSlice):
-            normalized.append(SectionAlignmentSlice(
-                tuple(item.source_paragraphs), tuple(item.target_paragraphs),
-            ))
-        else:
-            normalized.append(SectionAlignmentSlice(tuple(item[0]), tuple(item[1])))
-    slices = tuple(normalized)
+    slices = tuple(
+        SectionAlignmentSlice(tuple(item.source_paragraphs), tuple(item.target_paragraphs))
+        for item in section_slices
+    )
     flattened_sources = tuple(
         paragraph for section in slices for paragraph in section.source_paragraphs
     )
@@ -159,7 +154,7 @@ def _chapter_source_seq(local_seq: int, source_count: int, source_offset: int) -
 
 
 def merge_section_alignments(
-    section_results: Sequence[tuple[AlignmentOut, int, int]],
+    section_results: Sequence[tuple[AlignmentOut, SectionAlignmentSlice]],
 ) -> AlignmentOut:
     violations: list[str] = []
     offending: set[int] = set()
@@ -167,9 +162,9 @@ def merge_section_alignments(
     missing_quotes: list[str] = []
     source_offset = 0
     target_offset = 0
-    for section_index, (alignment, source_count, target_count) in enumerate(
-        section_results, 1,
-    ):
+    for section_index, (alignment, section) in enumerate(section_results, 1):
+        source_count = len(section.source_paragraphs)
+        target_count = len(section.target_paragraphs)
         for row in alignment.alignments:
             source_ok = 1 <= row.source_seq <= source_count
             chapter_source = _chapter_source_seq(
@@ -217,9 +212,7 @@ def _request_alignment(
 def align_chapter(
     *, client: OmpClient, model_selector: str, source_paragraphs: Sequence[SourceParagraph],
     target_paragraphs: Sequence[str], stage: str = "align",
-    section_slices: Sequence[
-        SectionAlignmentSlice | tuple[Sequence[SourceParagraph], Sequence[str]]
-    ] | None = None,
+    section_slices: Sequence[SectionAlignmentSlice] | None = None,
     input_budget: int = CHEAP_MODEL_INPUT_BUDGET_TOKENS,
     on_overflow_fallback: Callable[[OverflowFallbackResult[AlignmentOut]], None] | None = None,
 ) -> AlignmentOut:
@@ -242,10 +235,8 @@ def align_chapter(
             )
 
         def merge(results: Sequence[AlignmentOut]) -> AlignmentOut:
-            return merge_section_alignments([
-                (result, len(section.source_paragraphs), len(section.target_paragraphs))
-                for result, section in zip(results, slices, strict=True)
-            ])
+            return merge_section_alignments(list(zip(results, slices, strict=True)))
+
 
         fallback = run_with_section_overflow_fallback(
             chapter_payload_text=payload, run_chapter=run_chapter, sections=slices,

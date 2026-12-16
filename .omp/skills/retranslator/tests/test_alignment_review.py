@@ -488,7 +488,13 @@ def test_section_overflow_helper_propagates_section_truncation():
         )
 
 
+def make_slice(sources, targets):
+    return alignment_module.SectionAlignmentSlice(tuple(sources), tuple(targets))
+
+
 def test_merge_section_alignments_shifts_indices_and_combines_missing_quotes():
+    sources = source_paragraphs(10)
+    targets = [f"Цель {seq}." for seq in range(1, 12)]
     section_a = alignment_rows(
         [(1, [1]), (2, [2]), (3, [3, 4]), (4, [5]), (5, [6])], ["Источник 1."],
     )
@@ -497,8 +503,8 @@ def test_merge_section_alignments_shifts_indices_and_combines_missing_quotes():
     )
 
     merged = alignment_module.merge_section_alignments([
-        (section_a, 5, 6),
-        (section_b, 5, 5),
+        (section_a, make_slice(sources[:5], targets[:6])),
+        (section_b, make_slice(sources[5:], targets[6:])),
     ])
 
     assert merged == AlignmentOut(
@@ -530,22 +536,24 @@ def test_merge_section_alignments_shifts_indices_and_combines_missing_quotes():
 def test_merge_section_alignments_rejects_local_target_outside_section_range(
     local_target, target_count, expected_offending,
 ):
+    sources = source_paragraphs(10)
     with pytest.raises(AlignmentInvariantError) as caught:
         alignment_module.merge_section_alignments([
-            (alignment_rows([(1, [local_target])]), 5, target_count),
-            (alignment_rows([(1, [1])]), 5, 5),
+            (alignment_rows([(1, [local_target])]), make_slice(sources[:5], ["Т."] * target_count)),
+            (alignment_rows([(1, [1])]), make_slice(sources[5:], ["Т."] * 5)),
         ])
     assert caught.value.offending_source_seqs == (expected_offending,)
 
 
 def test_merge_section_alignments_maps_section_target_overflow_to_chapter_source():
+    sources = source_paragraphs(4)
     section_a = alignment_rows([(1, [1]), (2, [2])])
     section_b = alignment_rows([(2, [2])])
 
     with pytest.raises(AlignmentInvariantError) as caught:
         alignment_module.merge_section_alignments([
-            (section_a, 2, 2),
-            (section_b, 2, 1),
+            (section_a, make_slice(sources[:2], ["Т.", "Т."])),
+            (section_b, make_slice(sources[2:], ["Т."])),
         ])
 
     assert caught.value.offending_source_seqs == (4,)
@@ -555,10 +563,11 @@ def test_merge_section_alignments_maps_section_target_overflow_to_chapter_source
 def test_merge_section_alignments_rejects_local_source_outside_section_range(
     section_source_seq, expected_offending,
 ):
+    sources = source_paragraphs(3)
     with pytest.raises(AlignmentInvariantError) as caught:
         alignment_module.merge_section_alignments([
-            (alignment_rows([(1, [1]), (2, [2])]), 2, 2),
-            (alignment_rows([(section_source_seq, [1])]), 1, 1),
+            (alignment_rows([(1, [1]), (2, [2])]), make_slice(sources[:2], ["Т.", "Т."])),
+            (alignment_rows([(section_source_seq, [1])]), make_slice(sources[2:], ["Т."])),
         ])
     assert caught.value.offending_source_seqs == (expected_offending,)
 
@@ -607,10 +616,8 @@ def test_align_chapter_falls_back_to_section_alignment_when_payload_exceeds_inpu
             client=client, model_selector=SELECTOR, source_paragraphs=sources,
             target_paragraphs=targets,
             section_slices=[
-                (sources[:5], targets[:6]),
-                alignment_module.SectionAlignmentSlice(
-                    tuple(sources[5:]), tuple(targets[6:]),
-                ),
+                make_slice(sources[:5], targets[:6]),
+                make_slice(sources[5:], targets[6:]),
             ],
             input_budget=budget, on_overflow_fallback=fallbacks.append,
         )
@@ -647,7 +654,10 @@ def test_align_chapter_validates_merged_chapter_invariants_after_fallback():
         alignment_module.align_chapter(
             client=client, model_selector=SELECTOR, source_paragraphs=sources,
             target_paragraphs=targets,
-            section_slices=[(sources[:1], targets[:2]), (sources[1:], targets[2:])],
+            section_slices=[
+                make_slice(sources[:1], targets[:2]),
+                make_slice(sources[1:], targets[2:]),
+            ],
             input_budget=1,
         )
 
@@ -682,7 +692,10 @@ def test_align_chapter_falls_back_to_sections_when_chapter_call_truncates():
         result = alignment_module.align_chapter(
             client=client, model_selector=SELECTOR, source_paragraphs=sources,
             target_paragraphs=["Текст.", "Текст."],
-            section_slices=[(sources[:1], ["Текст."]), (sources[1:], ["Текст."])],
+            section_slices=[
+                make_slice(sources[:1], ["Текст."]),
+                make_slice(sources[1:], ["Текст."]),
+            ],
             input_budget=10**6, on_overflow_fallback=fallbacks.append,
         )
 
@@ -706,7 +719,7 @@ def test_align_chapter_reraises_truncation_when_cannot_split_into_multiple_secti
     elif section_kind == "empty":
         slices = ()
     else:
-        slices = [(sources, ["Текст.", "Текст."])]
+        slices = [make_slice(sources, ["Текст.", "Текст."])]
 
     def run(argv, **kwargs):
         calls.append(True)
@@ -727,9 +740,9 @@ def test_align_chapter_rejects_mismatched_section_slices_before_worker_call(mism
     sources = source_paragraphs(4)
     targets = ["Текст."] * 4
     sections = (
-        [(sources[:2], targets[:2]), (sources[2:], targets[2:3])]
+        [make_slice(sources[:2], targets[:2]), make_slice(sources[2:], targets[2:3])]
         if mismatch == "target"
-        else [(sources[:2], targets[:2]), (sources[1:], targets[2:])]
+        else [make_slice(sources[:2], targets[:2]), make_slice(sources[1:], targets[2:])]
     )
 
     def run(argv, **kwargs):
@@ -762,7 +775,10 @@ def test_align_chapter_rejects_section_fallback_truncation():
         alignment_module.align_chapter(
             client=client, model_selector=SELECTOR, source_paragraphs=sources,
             target_paragraphs=["Текст.", "Текст."],
-            section_slices=[(sources[:1], ["Текст."]), (sources[1:], ["Текст."])],
+            section_slices=[
+                make_slice(sources[:1], ["Текст."]),
+                make_slice(sources[1:], ["Текст."]),
+            ],
             input_budget=10**6,
         )
 

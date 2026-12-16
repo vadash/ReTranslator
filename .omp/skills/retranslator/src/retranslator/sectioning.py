@@ -142,12 +142,6 @@ def estimate_tokens(
     return math.ceil(framing_overhead + body)
 
 
-def _run_sections[T, S](
-    sections: Sequence[S], run_section: Callable[[S], T], merge: Callable[[Sequence[T]], T],
-) -> T:
-    return merge([run_section(section) for section in sections])
-
-
 def run_with_section_overflow_fallback[T, S](
     chapter_payload_text: str, run_chapter: Callable[[], T], sections: Sequence[S],
     run_section: Callable[[S], T], merge: Callable[[Sequence[T]], T],
@@ -157,26 +151,27 @@ def run_with_section_overflow_fallback[T, S](
         raise ValueError("input_budget must be greater than zero")
     estimated_tokens = estimate_tokens(chapter_payload_text)
     section_count = len(sections)
+    fallback_reason: Literal["input_budget", "truncation"] | None = None
     if section_count >= 2 and estimated_tokens > input_budget:
-        return OverflowFallbackResult(
-            data=_run_sections(sections, run_section, merge), used_fallback=True,
-            fallback_reason="input_budget", section_count=section_count,
-            estimated_input_tokens=estimated_tokens,
-        )
-    try:
-        data = run_chapter()
-    except WorkerTruncationError:
-        if section_count < 2:
-            raise
-        return OverflowFallbackResult(
-            data=_run_sections(sections, run_section, merge), used_fallback=True,
-            fallback_reason="truncation", section_count=section_count,
-            estimated_input_tokens=estimated_tokens,
-        )
+        fallback_reason = "input_budget"
+    else:
+        try:
+            data = run_chapter()
+        except WorkerTruncationError:
+            if section_count < 2:
+                raise
+            fallback_reason = "truncation"
+        else:
+            return OverflowFallbackResult(
+                data=data, used_fallback=False, fallback_reason=None,
+                section_count=max(1, section_count), estimated_input_tokens=estimated_tokens,
+            )
+    merged = merge([run_section(section) for section in sections])
     return OverflowFallbackResult(
-        data=data, used_fallback=False, fallback_reason=None,
-        section_count=max(1, section_count), estimated_input_tokens=estimated_tokens,
+        data=merged, used_fallback=True, fallback_reason=fallback_reason,
+        section_count=section_count, estimated_input_tokens=estimated_tokens,
     )
+
 
 
 def _snap_boundary(
