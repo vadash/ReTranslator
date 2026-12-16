@@ -1,4 +1,5 @@
 import json
+import logging
 import shutil
 import statistics
 from collections.abc import Callable, Sequence
@@ -19,6 +20,8 @@ from retranslator.constants import (
 from retranslator.omp_client import OmpClient, WorkerError
 from retranslator.prepare import prepare_book
 from retranslator.translation import DraftFormatError, SourceParagraph, draft_section
+
+logger = logging.getLogger(__name__)
 
 
 class RunnerHaltError(RuntimeError):
@@ -74,19 +77,6 @@ def compute_char_ratio(
     return target_chars / source_chars
 
 
-def _decode_final_prose(raw: str) -> list[str]:
-    stripped = raw.lstrip()
-    if stripped.startswith("["):
-        try:
-            parsed = json.loads(raw)
-        except (json.JSONDecodeError, TypeError):
-            parsed = None
-        if isinstance(parsed, list) and all(isinstance(item, str) for item in parsed):
-            return parsed
-    lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    return [line.strip() for line in lines if line.strip()]
-
-
 def evaluate_char_ratio_diagnostic(
     conn, *, chapter_num: int, source_texts: Sequence[str],
     target_texts: Sequence[str],
@@ -105,7 +95,7 @@ def evaluate_char_ratio_diagnostic(
         source = [text for (text,) in conn.execute(
             "SELECT text FROM source_paragraphs WHERE chapter_num = ? ORDER BY seq",
             (other_num,))]
-        ratio = compute_char_ratio(source, _decode_final_prose(final_prose))
+        ratio = compute_char_ratio(source, export.decode_prose_paragraphs(final_prose))
         if ratio is not None:
             baseline.append(ratio)
     if len(baseline) < CHAR_RATIO_MIN_CHAPTERS:
@@ -195,37 +185,35 @@ def translate_chapter(
         raise RunnerHaltError(str(exc), stage=stage, log_path=log_path) from exc
     prose_json = json.dumps(assembled, ensure_ascii=False)
     alignment_json = alignment.model_dump_json()
+    diagnostic: CharRatioDiagnostic | None = None
     with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
-        diagnostic = evaluate_char_ratio_diagnostic(
-            conn, chapter_num=chapter_num,
-            source_texts=[paragraph.text for paragraph in source],
-            target_texts=assembled,
-        )
         conn.execute(
             "UPDATE chapters SET draft_prose = ?, draft_alignment = ?, translated_heading = ?, "
             "translation_status = 'translated', proofread_status = 'pending', needs_regen = 0 "
             "WHERE chapter_num = ?", (prose_json, alignment_json, heading, chapter_num))
         if no_review:
+            # Char-ratio diagnostics apply to final_prose commits only (never Tx 1 drafts).
+            diagnostic = evaluate_char_ratio_diagnostic(
+                conn, chapter_num=chapter_num,
+                source_texts=[paragraph.text for paragraph in source],
+                target_texts=assembled,
+            )
             first_publication = conn.execute(
                 "SELECT final_prose IS NULL FROM chapters WHERE chapter_num = ?",
                 (chapter_num,)).fetchone()[0]
             conn.execute("UPDATE chapters SET final_prose = ?, final_alignment = ? "
                          "WHERE chapter_num = ?", (prose_json, alignment_json, chapter_num))
             conn.execute("DELETE FROM review_queue WHERE chapter_num = ?", (chapter_num,))
+            if diagnostic is not None:
+                conn.execute(
+                    "INSERT INTO review_queue (chapter_num, para_seq, issue_type, severity, "
+                    "source_stage, reason, status) "
+                    "VALUES (?, NULL, 'char_ratio_outlier', 'advisory', 'diagnostic', ?, 'open')",
+                    (chapter_num, diagnostic.reason),
+                )
             conn.execute("UPDATE book_meta SET content_version = content_version + 1, "
                          "chapters_since_backup = chapters_since_backup + ? WHERE id = 1",
                          (first_publication,))
-        else:
-            conn.execute(
-                "DELETE FROM review_queue WHERE chapter_num = ? "
-                "AND issue_type = 'char_ratio_outlier'", (chapter_num,))
-        if diagnostic is not None:
-            conn.execute(
-                "INSERT INTO review_queue (chapter_num, para_seq, issue_type, severity, "
-                "source_stage, reason, status) "
-                "VALUES (?, NULL, 'char_ratio_outlier', 'advisory', 'diagnostic', ?, 'open')",
-                (chapter_num, diagnostic.reason),
-            )
         conn.execute("UPDATE book_meta SET last_error_stage = NULL, last_error_message = NULL, "
                      "last_error_log_path = NULL WHERE id = 1")
         content_version = conn.execute(
@@ -235,8 +223,11 @@ def translate_chapter(
         overrides_hash = store.compute_overrides_sha256(paths.overrides_path)
         try:
             export.export_book(paths.book_path)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.warning(
+                "Export skipped for locked or unwritable output %s (stale published_version): %s",
+                paths.output_txt_path(target_lang), exc,
+            )
         else:
             with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
                 conn.execute("UPDATE book_meta SET published_version = ?, overrides_sha256 = ? "

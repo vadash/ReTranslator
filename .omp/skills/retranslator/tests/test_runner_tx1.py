@@ -395,7 +395,29 @@ def test_locked_export_target_keeps_chapter_and_continues(tmp_path, monkeypatch)
     assert read_row(paths, "chapters", "WHERE chapter_num = 1")["final_prose"] is not None
 
 
-def test_locked_export_target_leaves_newer_content_unpublished(tmp_path, monkeypatch):
+def test_tx1_default_mode_does_not_write_char_ratio_diagnostic(tmp_path):
+    from retranslator.runner import translate_chapter
+
+    paths = make_book(tmp_path, count=4)
+    worker = RecordedWorker(paths, texts=iter(
+        ["abcdefghij", "abcdefghij", "abcdefghij", "x" * 30]))
+    with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
+        for chapter_num in range(1, 4):
+            translate_chapter(
+                paths, chapter_num=chapter_num, client=client,
+                translation_model=MODEL, cheap_model=MODEL,
+                target_lang="ru", no_review=True,
+            )
+        result = translate_chapter(
+            paths, chapter_num=4, client=client,
+            translation_model=MODEL, cheap_model=MODEL,
+            target_lang="ru", no_review=False,
+        )
+    assert result.diagnostic is None
+    assert review_rows(paths) == []
+
+
+def test_locked_export_target_leaves_newer_content_unpublished(tmp_path, monkeypatch, caplog):
     from retranslator.runner import run_translation
 
     paths = make_book(tmp_path, count=1)
@@ -405,7 +427,10 @@ def test_locked_export_target_leaves_newer_content_unpublished(tmp_path, monkeyp
         raise PermissionError("target locked")
 
     monkeypatch.setattr(export, "export_book", locked_export)
-    with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
+    with (
+        caplog.at_level("WARNING", logger="retranslator.runner"),
+        OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client,
+    ):
         result = run_translation(paths.book_path, client=client, no_review=True)
     meta = read_row(paths, "book_meta")
     assert result.chapters_translated == 1
@@ -415,6 +440,7 @@ def test_locked_export_target_leaves_newer_content_unpublished(tmp_path, monkeyp
     assert meta["published_version"] == 0
     assert meta["run_state"] == "idle"
     assert read_row(paths, "chapters")["final_prose"] is not None
+    assert str(paths.output_txt_path("ru")) in caplog.text
 
 
 def test_translate_uses_cheap_model_for_alignment_and_persists_settings(tmp_path):
