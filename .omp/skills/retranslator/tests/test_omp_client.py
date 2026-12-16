@@ -394,3 +394,52 @@ def test_failed_log_retention_preserves_latest_twenty_and_unrelated_files(tmp_pa
 def test_workspace_exposes_failed_worker_logs_directory(tmp_path):
     paths = WorkspacePaths.for_book(tmp_path / "book.txt")
     assert paths.logs_dir == tmp_path / "book.retranslator" / "logs"
+
+
+def test_structured_exit_code_four_retries_as_schema_failure(tmp_path):
+    calls = []
+    inputs = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        inputs.append(kwargs["input"].decode("utf-8"))
+        if len(calls) < 3:
+            return subprocess.CompletedProcess(
+                argv, 4, structured_stream(yielded(status="aborted")), b"schema error",
+            )
+        return subprocess.CompletedProcess(argv, 0, structured_stream(yielded()), b"")
+
+    with OmpClient(subprocess_runner=runner) as client:
+        result = client.call_structured(
+            model_selector=SELECTOR, system_prompt_path=prompt_file(tmp_path),
+            user_prompt="Source", schema_model=AlignmentOut,
+        )
+    assert result.attempts == 3
+    assert len(calls) == 3
+    assert "one final yield" in inputs[1] and "one final yield" in inputs[2]
+
+
+def test_structured_accepts_single_final_yield_after_error_yield():
+    errored = {"type": "tool_execution_end", "toolName": "yield", "isError": True,
+               "result": {"details": {"status": "error"}}}
+    stream = ndjson(
+        {"type": "agent_start"},
+        assistant(stop="toolUse"), errored,
+        assistant(stop="toolUse"), yielded(),
+        {"type": "agent_end", "isTerminal": True},
+    )
+    result = validate_structured(stream)
+    assert result.data == AlignmentOut.model_validate(VALID_DATA)
+
+
+def test_structured_rejects_error_yield_superseding_valid_yield():
+    errored = {"type": "tool_execution_end", "toolName": "yield", "isError": True,
+               "result": {"details": {"status": "error"}}}
+    stream = ndjson(
+        {"type": "agent_start"},
+        assistant(stop="toolUse"), yielded(),
+        assistant(stop="toolUse"), errored,
+        {"type": "agent_end", "isTerminal": True},
+    )
+    with pytest.raises(WorkerSchemaError):
+        validate_structured(stream)

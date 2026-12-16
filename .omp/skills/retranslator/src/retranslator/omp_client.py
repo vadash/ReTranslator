@@ -179,6 +179,7 @@ def _read_stream(*, stdout: bytes, model_selector: str) -> list[dict]:
 
 def _validated_stream(
     *, stdin: bytes, stdout: bytes, stderr: bytes, returncode: int, model_selector: str,
+    is_structured: bool = False,
 ) -> tuple[list[dict], list[dict], int | None]:
     try:
         nonblank = bool(stdin.decode("utf-8").strip())
@@ -204,6 +205,9 @@ def _validated_stream(
     if returncode != 0 or error_events:
         if _TRANSIENT.search(diagnostic):
             raise WorkerTransientError(f"Worker service failed with exit code {returncode}")
+        # omp --output-schema exits 4 when a run ends without a valid yield result.
+        if returncode == 4 and is_structured:
+            raise WorkerSchemaError("Worker exited with code 4 (structured output rejected or missing yield)")
         if returncode != 0:
             raise WorkerInvocationError(f"Worker exited with code {returncode}")
         raise WorkerStopError("Worker emitted an error event")
@@ -242,17 +246,25 @@ def validate_structured_stream[T: BaseModel](
     schema_model: type[T], stderr: bytes = b"", attempts: int = 1,
 ) -> StructuredResult[T]:
     events, _, tokens = _validated_stream(
-        stdin=stdin, stdout=stdout, stderr=stderr, returncode=returncode, model_selector=model_selector,
+        stdin=stdin, stdout=stdout, stderr=stderr, returncode=returncode,
+        model_selector=model_selector, is_structured=True,
     )
     yields = [(index, event) for index, event in enumerate(events)
               if event["type"] == "tool_execution_end" and event.get("toolName") == "yield"]
-    if len(yields) != 1:
-        raise WorkerSchemaError("Worker requires one complete, non-sectioned yield object")
-    index, event = yields[0]
+    for _, yield_event in yields:
+        yield_result = yield_event.get("result")
+        yield_details = yield_result.get("details") if isinstance(yield_result, dict) else None
+        if isinstance(yield_details, dict) and isinstance(yield_details.get("type"), list):
+            raise WorkerSchemaError("Worker emitted a sectioned yield")
+    # Allow an earlier tool-error yield when followed by one unambiguous final accepted yield.
+    accepted = [(index, event) for index, event in yields if event.get("isError") is False]
+    if len(accepted) != 1 or accepted[0][0] != yields[-1][0]:
+        raise WorkerSchemaError("Worker requires one complete, non-sectioned final yield object")
+    index, event = accepted[0]
     result = event.get("result")
     details = result.get("details") if isinstance(result, dict) else None
     if (
-        event.get("isError") is not False or not isinstance(details, dict)
+        not isinstance(details, dict)
         or details.get("status") != "success" or "data" not in details
         or details.get("schemaOverridden", False) is not False
         or details.get("type", "result") != "result"
