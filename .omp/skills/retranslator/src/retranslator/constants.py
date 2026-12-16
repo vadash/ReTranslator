@@ -94,6 +94,10 @@ MAX_SCHEMA_ATTEMPTS = 3
 WORKER_MAX_TIME_ARG = "10m"
 WORKER_SUBPROCESS_TIMEOUT_SECONDS = 660
 
+# Front-matter preamble detection bounds (provisional calibration).
+FRONT_MATTER_MAX_LINE_LENGTH = 120
+FRONT_MATTER_TITLE_MAX_LENGTH = 80
+
 # Durability and retention (structural/design choices).
 SQLITE_BUSY_TIMEOUT_MS = 5_000
 BACKUP_INTERVAL_CHAPTERS = 50

@@ -34,6 +34,8 @@ from retranslator.constants import (
     ENCODING_PLAUSIBILITY_WORD_VALID_SCORE,
     ENCODING_PLAUSIBILITY_WORD_VOWELLESS_SCORE,
     ENCODING_TIE_MARGIN,
+    FRONT_MATTER_MAX_LINE_LENGTH,
+    FRONT_MATTER_TITLE_MAX_LENGTH,
     RUSSIAN_LETTER_FREQUENCIES,
     SECTION_KINDS,
 )
@@ -390,11 +392,15 @@ def _is_front_matter_preamble(lines: list[str], preamble_lines: list[int]) -> bo
     has_metadata = False
     for offset, index in enumerate(preamble_lines):
         line = lines[index].strip()
-        if len(line) > 120 or re.search(r'[。！？!?“”「」『』«»"]', line):
+        if len(line) > FRONT_MATTER_MAX_LINE_LENGTH:
             return False
         if _FRONT_MATTER_METADATA.fullmatch(line):
             has_metadata = True
-        elif offset != 0 or len(line) > 80 or re.search(r"[.,;:，；：]|^[—–-]", line):
+        elif (
+            offset != 0
+            or len(line) > FRONT_MATTER_TITLE_MAX_LENGTH
+            or re.search(r'[。！？!?“”「」『』«»".,;:，；：]|^[—–-]', line)
+        ):
             return False
     return has_metadata
 
@@ -472,6 +478,13 @@ def clean_and_split(text: str, *, auto: bool = False) -> PreparedBook:
         preamble_lines.clear()
         paragraphs.clear()
 
+    def close_before_heading(front_matter_allowed: bool) -> None:
+        if front_matter_allowed and _is_front_matter_preamble(lines, preamble_lines):
+            exclude_preamble()
+        else:
+            finish_chapter()
+        preamble_lines.clear()
+
     index = 0
     while index < len(lines):
         line = lines[index].strip()
@@ -497,11 +510,7 @@ def clean_and_split(text: str, *, auto: bool = False) -> PreparedBook:
             index = end
             continue
         if _VOLUME.match(line):
-            if front_matter_allowed and _is_front_matter_preamble(lines, preamble_lines):
-                exclude_preamble()
-            else:
-                finish_chapter()
-            preamble_lines.clear()
+            close_before_heading(front_matter_allowed)
             volume = line
             chapter_volume = volume
             heading = ""
@@ -510,11 +519,7 @@ def clean_and_split(text: str, *, auto: bool = False) -> PreparedBook:
             continue
         next_kind = _section_kind(line)
         if next_kind:
-            if front_matter_allowed and _is_front_matter_preamble(lines, preamble_lines):
-                exclude_preamble()
-            else:
-                finish_chapter()
-            preamble_lines.clear()
+            close_before_heading(front_matter_allowed)
             heading, chapter_volume, kind = line, volume, next_kind
             index += 1
             continue

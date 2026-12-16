@@ -174,6 +174,9 @@ def test_title_and_author_do_not_block_synopsis_and_toc_cleanup():
      "第一章 出发", None),
     ("Title: The Journey\nGenre: Adventure\nStatus: Complete", "Chapter 1", None),
     ("Название: Путь\nАвтор: Кто-то\nЖанр: Приключения", "Глава 1", None),
+    ("Название: «Путь»\nАвтор: Кто-то", "Глава 1", None),
+    ('Title: "The Journey"\nAuthor: Someone', "Chapter 1", None),
+    ("Title: Who Are You?\nAuthor: Someone", "Chapter 1", None),
 ])
 def test_metadata_preamble_before_first_heading_is_excluded(preamble, heading, volume):
     from retranslator.prepare import clean_and_split
