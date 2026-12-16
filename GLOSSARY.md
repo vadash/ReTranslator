@@ -10,4 +10,4 @@ ReTranslator translates long novels while preserving terminology, character voic
 
 **Targeted repair** checks a flagged passage against the source and corrects a specific defect when needed. A repaired chapter can still be due for proofreading.
 
-**Proofreading** covers all generated prose in a chapter, including passages that raised no warnings. It counts as complete for the current translation even when the reviewer makes no changes.
+**Proofreading** is the default full-chapter independent literary revision of generated prose, including passages that raised no warnings. It runs without prior flags and counts as complete for the current translation even when the reviewer makes no changes.
