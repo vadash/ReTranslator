@@ -18,6 +18,7 @@ from retranslator.proofreading import (
     ProofreadPrompt,
     ProofreadResult,
     build_proofread_prompt,
+    plan_edit_sections,
     proofread_section,
     resolve_draft_slice,
 )
@@ -140,10 +141,44 @@ def test_resolve_draft_slice_handles_split_and_merged_paragraphs_without_duplica
     assert resolve_draft_slice([2], drafts, merged) == (0, 1)
 
     split_slices = [
-        drafts[start:end] for start, end in (resolve_draft_slice([1], drafts, split),
-                                             resolve_draft_slice([2], drafts, split))
+        drafts[start:end]
+        for start, end in (
+            resolve_draft_slice([1], drafts, split),
+            resolve_draft_slice([2], drafts, split),
+        )
     ]
     assert [line for part in split_slices for line in part] == drafts
+
+
+def test_resolve_draft_slice_excludes_earlier_owned_merged_boundary():
+    drafts = ["a", "b", "c"]
+    merged = _alignment([(1, [1]), (2, [1]), (3, [2])])
+
+    earlier = resolve_draft_slice([1], drafts, merged)
+    current = resolve_draft_slice([2, 3], drafts, merged)
+
+    assert earlier == (0, 1)
+    assert current == (1, 2)
+    assert drafts[earlier[0] : earlier[1]] + drafts[current[0] : current[1]] == ["a", "b"]
+
+
+def test_plan_edit_sections_keeps_merged_source_paragraphs_together():
+    sources = _sources([f"Source {index}." for index in range(1, 5)])
+    drafts = ["Draft one.", "Draft two.", "Draft three."]
+    alignment = _alignment([(1, [1]), (2, [1]), (3, [2]), (4, [3])])
+
+    sections = plan_edit_sections(sources, target_units=1, draft_alignment=alignment)
+
+    assert all(section for section in sections)
+    assert [paragraph.seq for section in sections for paragraph in section] == [1, 2, 3, 4]
+    section_seqs = [{paragraph.seq for paragraph in section} for section in sections]
+    assert all((1 in seqs) == (2 in seqs) for seqs in section_seqs)
+    slices = [
+        resolve_draft_slice([paragraph.seq for paragraph in section], drafts, alignment)
+        for section in sections
+    ]
+    covered_indices = [index for start, end in slices for index in range(start, end)]
+    assert covered_indices == list(range(len(drafts)))
 
 
 def test_resolve_draft_slice_has_safe_fallback_when_alignment_unavailable_or_degenerate():
@@ -261,16 +296,12 @@ def test_full_chapter_prompt_includes_complete_source_draft_glossary_and_style()
         "Source four."
     ]
     draft_chapter = root.find("draft_chapter")
-    assert [node.text for node in draft_chapter.findall("draft_before/paragraph")] == [
-        "Draft one."
-    ]
+    assert [node.text for node in draft_chapter.findall("draft_before/paragraph")] == ["Draft one."]
     assert [node.text for node in draft_chapter.findall("target_draft/paragraph")] == [
         "Draft two.",
         "Draft three.",
     ]
-    assert [node.text for node in draft_chapter.findall("draft_after/paragraph")] == [
-        "Draft four."
-    ]
+    assert [node.text for node in draft_chapter.findall("draft_after/paragraph")] == ["Draft four."]
 
     combined = prompt.system_prompt + prompt.user_prompt
     assert "OMITTED-QUOTE-SENTINEL" not in combined
@@ -470,12 +501,14 @@ def test_windowed_fallback_clamps_context_at_chapter_boundaries():
     assert start_prompt.used_windowed_fallback is True
     assert start_root.find(".//source_before") is None
     assert start_root.find(".//draft_before") is None
-    assert [
-        node.text for node in start_root.findall("source_chapter/source_after/paragraph")
-    ] == ["Source two.", "Source three."]
-    assert [
-        node.text for node in start_root.findall("draft_chapter/draft_after/paragraph")
-    ] == ["Draft two.", "Draft three."]
+    assert [node.text for node in start_root.findall("source_chapter/source_after/paragraph")] == [
+        "Source two.",
+        "Source three.",
+    ]
+    assert [node.text for node in start_root.findall("draft_chapter/draft_after/paragraph")] == [
+        "Draft two.",
+        "Draft three.",
+    ]
 
     end_prompt = build_proofread_prompt(
         target_lang="ru",
@@ -488,12 +521,14 @@ def test_windowed_fallback_clamps_context_at_chapter_boundaries():
     end_root = ElementTree.fromstring(end_prompt.user_prompt)
     assert end_root.find(".//source_after") is None
     assert end_root.find(".//draft_after") is None
-    assert [
-        node.text for node in end_root.findall("source_chapter/source_before/paragraph")
-    ] == ["Source one.", "Source two."]
-    assert [
-        node.text for node in end_root.findall("draft_chapter/draft_before/paragraph")
-    ] == ["Draft one.", "Draft two."]
+    assert [node.text for node in end_root.findall("source_chapter/source_before/paragraph")] == [
+        "Source one.",
+        "Source two.",
+    ]
+    assert [node.text for node in end_root.findall("draft_chapter/draft_before/paragraph")] == [
+        "Draft one.",
+        "Draft two.",
+    ]
 
 
 def test_truncation_error_propagates_unchanged_from_proofread_section():

@@ -57,22 +57,43 @@ def decode_prose_paragraphs(raw: str) -> list[str]:
     return parsed if parsed is not None else split_unmarked_paragraphs(raw)
 
 
-def parse_draft_output(raw_text: str, *, expect_heading: bool) -> tuple[str | None, list[str]]:
+def parse_unmarked_prose(
+    raw_text: str,
+    *,
+    expect_heading: bool,
+    error_type: type[ValueError],
+    paragraph_ids_message: str,
+    empty_body_message: str,
+    empty_heading_message: str,
+    body_after_heading_message: str,
+) -> tuple[str | None, list[str]]:
     if re.search(r"\[C\d+_P\d+\]", raw_text):
-        raise DraftFormatError("Draft contains paragraph IDs instead of unmarked prose")
+        raise error_type(paragraph_ids_message)
     paragraphs = split_unmarked_paragraphs(raw_text)
     if not paragraphs:
-        raise DraftFormatError("Draft body is empty")
+        raise error_type(empty_body_message)
     heading = None
     if expect_heading:
         heading = paragraphs.pop(0)
         if heading.startswith("<chapter_heading>") and heading.endswith("</chapter_heading>"):
             heading = heading[len("<chapter_heading>") : -len("</chapter_heading>")].strip()
         if not heading:
-            raise DraftFormatError("Translated heading is empty")
+            raise error_type(empty_heading_message)
         if not paragraphs:
-            raise DraftFormatError("Draft body is empty after translated heading")
+            raise error_type(body_after_heading_message)
     return heading, paragraphs
+
+
+def parse_draft_output(raw_text: str, *, expect_heading: bool) -> tuple[str | None, list[str]]:
+    return parse_unmarked_prose(
+        raw_text,
+        expect_heading=expect_heading,
+        error_type=DraftFormatError,
+        paragraph_ids_message="Draft contains paragraph IDs instead of unmarked prose",
+        empty_body_message="Draft body is empty",
+        empty_heading_message="Translated heading is empty",
+        body_after_heading_message="Draft body is empty after translated heading",
+    )
 
 
 def is_russian_target(target_lang: str) -> bool:
@@ -85,7 +106,7 @@ def get_draft_prompt_resource(target_lang: str) -> Traversable:
     return get_package_resource("prompts", name)
 
 
-def _add_text_element(
+def add_text_element(
     parent: ElementTree.Element,
     tag: str,
     value: str | None,
@@ -95,7 +116,7 @@ def _add_text_element(
     ElementTree.SubElement(parent, tag).text = value.strip()
 
 
-def _append_glossary_entry(parent: ElementTree.Element, entry: GlossaryContextEntry) -> None:
+def append_glossary_entry(parent: ElementTree.Element, entry: GlossaryContextEntry) -> None:
     node = ElementTree.SubElement(parent, "entry")
     ElementTree.SubElement(node, "source").text = entry.source
     ElementTree.SubElement(node, "target").text = entry.target
@@ -108,11 +129,39 @@ def _append_glossary_entry(parent: ElementTree.Element, entry: GlossaryContextEn
         ("address_rules", entry.address_rules),
         ("notes", entry.notes),
     ):
-        _add_text_element(node, tag, value)
+        add_text_element(node, tag, value)
     if entry.facts:
         facts = ElementTree.SubElement(node, "facts")
         for fact in entry.facts:
             ElementTree.SubElement(facts, "fact").text = fact
+
+
+def append_glossary(root: ElementTree.Element, chapter_context: ChapterContext | None) -> None:
+    if chapter_context is None or not chapter_context.glossary_entries:
+        return
+    glossary = ElementTree.SubElement(root, "glossary")
+    for entry in chapter_context.glossary_entries:
+        append_glossary_entry(glossary, entry)
+
+
+def append_book_element(
+    root: ElementTree.Element,
+    *,
+    target_lang: str,
+    chapter_context: ChapterContext | None,
+) -> str:
+    book = ElementTree.SubElement(root, "book")
+    context_target = chapter_context.book.target_lang.strip() if chapter_context is not None else ""
+    resolved_target = context_target or target_lang.strip()
+    if chapter_context is not None:
+        book_context = chapter_context.book
+        add_text_element(book, "title", book_context.title)
+        add_text_element(book, "author", book_context.author)
+        add_text_element(book, "source_language", book_context.source_lang)
+    ElementTree.SubElement(book, "target_language").text = resolved_target
+    if chapter_context is not None and chapter_context.book.chapter_num is not None:
+        ElementTree.SubElement(book, "chapter_number").text = str(chapter_context.book.chapter_num)
+    return resolved_target
 
 
 def _append_reference_paragraphs(
@@ -138,24 +187,11 @@ def build_draft_user_payload(
     chapter_context: ChapterContext | None = None,
 ) -> str:
     root = ElementTree.Element("translation_request")
-    book = ElementTree.SubElement(root, "book")
-    context_target = chapter_context.book.target_lang.strip() if chapter_context is not None else ""
-    resolved_target = context_target or target_lang.strip()
-    if chapter_context is not None:
-        book_context = chapter_context.book
-        _add_text_element(book, "title", book_context.title)
-        _add_text_element(book, "author", book_context.author)
-        _add_text_element(book, "source_language", book_context.source_lang)
-    ElementTree.SubElement(book, "target_language").text = resolved_target
-    if chapter_context is not None and chapter_context.book.chapter_num is not None:
-        ElementTree.SubElement(book, "chapter_number").text = str(chapter_context.book.chapter_num)
+    append_book_element(root, target_lang=target_lang, chapter_context=chapter_context)
 
     if chapter_context is not None:
-        _add_text_element(root, "style", chapter_context.style_text)
-        if chapter_context.glossary_entries:
-            glossary = ElementTree.SubElement(root, "glossary")
-            for entry in chapter_context.glossary_entries:
-                _append_glossary_entry(glossary, entry)
+        add_text_element(root, "style", chapter_context.style_text)
+        append_glossary(root, chapter_context)
         if chapter_context.history_summaries:
             history = ElementTree.SubElement(root, "history", {"usage": "reference-only"})
             for summary in chapter_context.history_summaries:

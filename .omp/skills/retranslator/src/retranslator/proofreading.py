@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib.resources import as_file
@@ -12,14 +11,17 @@ from retranslator.constants import (
     EDITOR_INPUT_BUDGET_TOKENS,
     EDITOR_OVERFLOW_CONTEXT_PARAGRAPHS,
 )
-from retranslator.context import ChapterContext, GlossaryContextEntry
+from retranslator.context import ChapterContext
 from retranslator.contracts import AlignmentOut
 from retranslator.omp_client import OmpClient
-from retranslator.sectioning import estimate_tokens
+from retranslator.sectioning import estimate_tokens, plan_sections
 from retranslator.translation import (
     SourceParagraph,
+    add_text_element,
+    append_book_element,
+    append_glossary,
     is_russian_target,
-    split_unmarked_paragraphs,
+    parse_unmarked_prose,
 )
 
 
@@ -60,41 +62,69 @@ def resolve_draft_slice(
     if not target_source_seqs or draft_alignment is None:
         return (0, count)
     wanted = set(target_source_seqs)
+    minimum_source_seq = min(wanted)
     target_indices: list[int] = []
+    earlier_owned: set[int] = set()
     for row in draft_alignment.alignments:
         if row.source_seq in wanted:
             target_indices.extend(row.target_seqs)
+        if row.source_seq < minimum_source_seq:
+            earlier_owned.update(row.target_seqs)
     if not target_indices:
         return (0, count)
+    shared_earlier = {index for index in target_indices if index in earlier_owned}
+    if shared_earlier:
+        boundary = max(shared_earlier)
+        if any(index > boundary for index in target_indices):
+            target_indices = [index for index in target_indices if index not in shared_earlier]
     start = max(0, min(min(target_indices) - 1, count - 1))
     end = max(start + 1, min(max(target_indices), count))
     return (start, end)
 
 
-def _add_text_element(parent: ElementTree.Element, tag: str, value: str | None) -> None:
-    if value is None or not value.strip():
-        return
-    ElementTree.SubElement(parent, tag).text = value.strip()
-
-
-def _append_glossary_entry(parent: ElementTree.Element, entry: GlossaryContextEntry) -> None:
-    node = ElementTree.SubElement(parent, "entry")
-    ElementTree.SubElement(node, "source").text = entry.source
-    ElementTree.SubElement(node, "target").text = entry.target
-    ElementTree.SubElement(node, "type").text = entry.entity_type
-    for tag, value in (
-        ("canonical_source", entry.canonical_source),
-        ("canonical_target", entry.canonical_target),
-        ("gender", entry.gender),
-        ("speech", entry.speech),
-        ("address_rules", entry.address_rules),
-        ("notes", entry.notes),
-    ):
-        _add_text_element(node, tag, value)
-    if entry.facts:
-        facts = ElementTree.SubElement(node, "facts")
-        for fact in entry.facts:
-            ElementTree.SubElement(facts, "fact").text = fact
+def plan_edit_sections(
+    source_paragraphs: Sequence[SourceParagraph],
+    *,
+    target_units: int,
+    draft_alignment: AlignmentOut | None = None,
+) -> list[tuple[SourceParagraph, ...]]:
+    planned = plan_sections(source_paragraphs, target_units)
+    if not planned:
+        return []
+    if draft_alignment is None:
+        return [tuple(section) for section in planned]
+    paragraphs = list(source_paragraphs)
+    count = len(paragraphs)
+    positions_by_seq = {paragraph.seq: index for index, paragraph in enumerate(paragraphs)}
+    target_positions: dict[int, list[int]] = {}
+    for row in draft_alignment.alignments:
+        position = positions_by_seq.get(row.source_seq)
+        if position is None:
+            continue
+        for target_seq in row.target_seqs:
+            target_positions.setdefault(target_seq, []).append(position)
+    blocked = [False] * (count + 1)
+    for positions in target_positions.values():
+        first, last = min(positions), max(positions)
+        for boundary in range(first + 1, last + 1):
+            blocked[boundary] = True
+    allowed = [boundary for boundary in range(1, count) if not blocked[boundary]]
+    planned_cuts: list[int] = []
+    offset = 0
+    for section in planned[:-1]:
+        offset += len(section)
+        planned_cuts.append(offset)
+    cuts = [0]
+    previous = 0
+    for planned_cut in planned_cuts:
+        candidates = [boundary for boundary in allowed if boundary > previous]
+        if not candidates:
+            break
+        snapped = min(candidates, key=lambda boundary: (abs(boundary - planned_cut), boundary))
+        cuts.append(snapped)
+        previous = snapped
+    cuts.append(count)
+    return [tuple(paragraphs[cuts[index] : cuts[index + 1]]) for index in range(len(cuts) - 1)]
 
 
 def _append_paragraph_group(
@@ -119,18 +149,15 @@ def _locate_target_source_section(
     if not target_source_seqs:
         raise ValueError("target_source_seqs must not be empty")
     wanted = set(target_source_seqs)
-    positions = [index for index, paragraph in enumerate(source_paragraphs) if paragraph.seq in wanted]
+    positions = [
+        index for index, paragraph in enumerate(source_paragraphs) if paragraph.seq in wanted
+    ]
     if len(positions) != len(wanted):
         raise ValueError("Target source section references missing source paragraphs")
     start, last = positions[0], positions[-1]
     if any(source_paragraphs[index].seq not in wanted for index in range(start, last + 1)):
         raise ValueError("Target source section must be contiguous")
     return (start, last + 1)
-
-
-def _resolved_target_lang(target_lang: str, chapter_context: ChapterContext | None) -> str:
-    context_target = chapter_context.book.target_lang.strip() if chapter_context is not None else ""
-    return context_target or target_lang.strip()
 
 
 def _language_guidance(resolved_target: str) -> str:
@@ -188,29 +215,21 @@ def _build_proofread_user_payload(
         draft_after = draft_paragraphs[draft_end:]
 
     root = ElementTree.Element("proofreading_request")
-    book = ElementTree.SubElement(root, "book")
-    resolved_target = _resolved_target_lang(target_lang, chapter_context)
-    if chapter_context is not None:
-        book_context = chapter_context.book
-        _add_text_element(book, "title", book_context.title)
-        _add_text_element(book, "author", book_context.author)
-        _add_text_element(book, "source_language", book_context.source_lang)
-    ElementTree.SubElement(book, "target_language").text = resolved_target
-    if chapter_context is not None and chapter_context.book.chapter_num is not None:
-        ElementTree.SubElement(book, "chapter_number").text = str(chapter_context.book.chapter_num)
+    resolved_target = append_book_element(
+        root,
+        target_lang=target_lang,
+        chapter_context=chapter_context,
+    )
     ElementTree.SubElement(root, "language_guidance").text = _language_guidance(resolved_target)
 
     if chapter_context is not None:
-        _add_text_element(root, "style", chapter_context.style_text)
-        if chapter_context.glossary_entries:
-            glossary = ElementTree.SubElement(root, "glossary")
-            for entry in chapter_context.glossary_entries:
-                _append_glossary_entry(glossary, entry)
+        add_text_element(root, "style", chapter_context.style_text)
+        append_glossary(root, chapter_context)
 
     include_headings = section_index == 1 and bool((original_heading or "").strip())
     source_chapter = ElementTree.SubElement(root, "source_chapter")
     if include_headings:
-        _add_text_element(source_chapter, "chapter_heading", original_heading)
+        add_text_element(source_chapter, "chapter_heading", original_heading)
     _append_paragraph_group(
         source_chapter,
         "source_before",
@@ -231,7 +250,7 @@ def _build_proofread_user_payload(
 
     draft_chapter = ElementTree.SubElement(root, "draft_chapter")
     if include_headings:
-        _add_text_element(draft_chapter, "draft_heading", draft_heading)
+        add_text_element(draft_chapter, "draft_heading", draft_heading)
     _append_paragraph_group(draft_chapter, "draft_before", draft_before, reference_only=True)
     _append_paragraph_group(draft_chapter, "target_draft", draft_target)
     _append_paragraph_group(draft_chapter, "draft_after", draft_after, reference_only=True)
@@ -311,20 +330,15 @@ def _parse_proofread_output(
     *,
     expect_heading: bool,
 ) -> tuple[str | None, tuple[str, ...]]:
-    if re.search(r"\[C\d+_P\d+\]", raw_text):
-        raise ProofreadFormatError("Proofread output contains paragraph IDs instead of unmarked prose")
-    paragraphs = split_unmarked_paragraphs(raw_text)
-    if not paragraphs:
-        raise ProofreadFormatError("Proofread output is empty")
-    heading: str | None = None
-    if expect_heading:
-        heading = paragraphs.pop(0)
-        if heading.startswith("<chapter_heading>") and heading.endswith("</chapter_heading>"):
-            heading = heading[len("<chapter_heading>") : -len("</chapter_heading>")].strip()
-        if not heading:
-            raise ProofreadFormatError("Revised heading is empty")
-        if not paragraphs:
-            raise ProofreadFormatError("Proofread body is empty after revised heading")
+    heading, paragraphs = parse_unmarked_prose(
+        raw_text,
+        expect_heading=expect_heading,
+        error_type=ProofreadFormatError,
+        paragraph_ids_message=("Proofread output contains paragraph IDs instead of unmarked prose"),
+        empty_body_message="Proofread output is empty",
+        empty_heading_message="Revised heading is empty",
+        body_after_heading_message="Proofread body is empty after revised heading",
+    )
     return heading, tuple(paragraphs)
 
 
