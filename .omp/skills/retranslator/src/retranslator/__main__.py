@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from retranslator.constants import (
     DEFAULT_INPUT_BUDGET_TOKENS,
     DEFAULT_OUTPUT_BUDGET_TOKENS,
+    EDITOR_INPUT_BUDGET_TOKENS,
 )
 from retranslator.export import export_book, get_status
 from retranslator.prepare import prepare_book
@@ -74,15 +75,27 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="TOKENS",
         help=f"Output token budget (default: {DEFAULT_OUTPUT_BUDGET_TOKENS}).",
     )
-
-    prepare.add_argument("--no-review", action="store_true")
+    prepare.add_argument(
+        "--editor-input",
+        default=None,
+        metavar="TOKENS",
+        help=f"Editor input token budget (default: {EDITOR_INPUT_BUDGET_TOKENS}).",
+    )
+    prepare_review = prepare.add_mutually_exclusive_group()
+    prepare_review.add_argument("--review", dest="no_review", action="store_false")
+    prepare_review.add_argument("--no-review", dest="no_review", action="store_true")
+    prepare.set_defaults(no_review=False)
 
     translate = subparsers.add_parser("translate", help="Translate pending book chapters.")
     translate.add_argument("book", help="Path to the source book TXT.")
     translate.add_argument("--translation-model", default=None)
+    translate.add_argument("--editor-model", default=None)
     translate.add_argument("--cheap-model", default=None)
     translate.add_argument("--to", default=None, metavar="LANG")
-    translate.add_argument("--no-review", action="store_true", default=None)
+    translate_review = translate.add_mutually_exclusive_group()
+    translate_review.add_argument("--review", dest="no_review", action="store_false")
+    translate_review.add_argument("--no-review", dest="no_review", action="store_true")
+    translate.set_defaults(no_review=None)
     translate.add_argument(
         "--input",
         default=None,
@@ -94,6 +107,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="TOKENS",
         help="Output token budget override for this book.",
+    )
+    translate.add_argument(
+        "--editor-input",
+        default=None,
+        metavar="TOKENS",
+        help="Editor input token budget override for this book.",
     )
 
     status = subparsers.add_parser(
@@ -142,6 +161,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if args.output is not None
                     else DEFAULT_OUTPUT_BUDGET_TOKENS
                 ),
+                editor_input_budget=(
+                    parse_token_budget(args.editor_input)
+                    if args.editor_input is not None
+                    else EDITOR_INPUT_BUDGET_TOKENS
+                ),
             )
             print(prepare_summary.format_summary())
             return 0
@@ -149,12 +173,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             run_summary = run_translation(
                 args.book,
                 translation_model=args.translation_model,
+                editor_model=args.editor_model,
                 cheap_model=args.cheap_model,
                 target_lang=args.to,
                 no_review=args.no_review,
                 input_budget=(parse_token_budget(args.input) if args.input is not None else None),
                 output_budget=(
                     parse_token_budget(args.output) if args.output is not None else None
+                ),
+                editor_input_budget=(
+                    parse_token_budget(args.editor_input) if args.editor_input is not None else None
                 ),
             )
             print(run_summary.format_summary())

@@ -742,9 +742,12 @@ def prepare_book(
     no_review: bool = False,
     input_budget: int = DEFAULT_INPUT_BUDGET_TOKENS,
     output_budget: int = DEFAULT_OUTPUT_BUDGET_TOKENS,
+    editor_input_budget: int = EDITOR_INPUT_BUDGET_TOKENS,
 ) -> PrepareSummary:
-    if input_budget <= 0 or output_budget <= 0:
+    if input_budget <= 0 or output_budget <= 0 or editor_input_budget <= 0:
         raise ValueError("Token budgets must be greater than zero")
+    editor_model = editor_model or translation_model
+    cheap_model = cheap_model or editor_model
     paths = WorkspacePaths.for_book(book_path)
     probe = probe_encoding(paths.book_path.read_bytes(), manual_encoding=manual_encoding)
     text = probe.text
@@ -788,7 +791,7 @@ def prepare_book(
                     editor_model,
                     cheap_model,
                     input_budget,
-                    EDITOR_INPUT_BUDGET_TOKENS,
+                    editor_input_budget,
                     output_budget,
                     int(no_review),
                 ),

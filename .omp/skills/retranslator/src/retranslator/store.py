@@ -378,11 +378,16 @@ def update_book_budgets(
     conn: sqlite3.Connection,
     *,
     input_budget: int | None = None,
+    editor_input_budget: int | None = None,
     output_budget: int | None = None,
 ) -> None:
     assignments: list[str] = []
     values: list[int] = []
-    for column, value in (("input_budget", input_budget), ("output_budget", output_budget)):
+    for column, value in (
+        ("input_budget", input_budget),
+        ("editor_input_budget", editor_input_budget),
+        ("output_budget", output_budget),
+    ):
         if value is None:
             continue
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:

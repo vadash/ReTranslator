@@ -100,6 +100,7 @@ class RecordedWorker:
         self.payloads = []
         self.alignment_calls = 0
         self.memory_calls = 0
+        self.proofread_calls = 0
 
     def __call__(self, argv, **kwargs):
         # A second writer must commit while the worker is outside every DB transaction.
@@ -159,6 +160,20 @@ class RecordedWorker:
             output = stream(
                 "",
                 data={"alignments": rows, "missing_source_quotes": missing_quotes},
+                provider=provider,
+                model=model_name,
+                output_tokens=self.output_tokens,
+            )
+        elif root.tag == "proofreading_request":
+            self.proofread_calls += 1
+            paragraphs = [
+                node.text or "" for node in root.findall("./draft_chapter/target_draft/paragraph")
+            ]
+            heading = root.find("./draft_chapter/draft_heading")
+            if heading is not None and (heading.text or "").strip():
+                paragraphs.insert(0, heading.text)
+            output = stream(
+                "\n\n".join(paragraphs),
                 provider=provider,
                 model=model_name,
                 output_tokens=self.output_tokens,
@@ -229,38 +244,31 @@ def test_checkpoint_and_optional_publication(tmp_path, no_review):
     assert chapter["translated_heading"] == "Глава"
     assert (chapter["translation_status"], chapter["proofread_status"], chapter["needs_regen"]) == (
         "translated",
-        "pending",
+        "completed" if not no_review else "pending",
         0,
     )
-    assert chapter["final_prose"] == (chapter["draft_prose"] if no_review else None)
-    assert chapter["final_alignment"] == (chapter["draft_alignment"] if no_review else None)
-    assert meta["content_version"] == (2 if no_review else 0)
-    assert meta["chapters_since_backup"] == (2 if no_review else 0)
-    assert meta["published_version"] == meta["content_version"]
+    assert chapter["final_prose"] == chapter["draft_prose"]
+    assert chapter["final_alignment"] == chapter["draft_alignment"]
+    assert meta["content_version"] == 2
+    assert meta["chapters_since_backup"] == 2
+    assert meta["published_version"] == 2
     assert meta["run_state"] == "idle"
     assert meta["cheap_model"] == MODEL
+    assert meta["editor_model"] == MODEL
+    assert meta["editor_input_budget"] == 24_000
     assert meta["last_error_stage"] is None
     assert meta["last_error_message"] is None
     assert meta["last_error_log_path"] is None
     assert result.chapters_translated == 2
-    assert result.published is no_review
-    assert paths.output_txt_path("ru").exists() is no_review
-    if no_review:
-        assert len(worker.schema_paths) == 4
-        assert len(set(worker.schema_paths)) == 2
-        assert worker.memory_calls == 2
-    else:
-        assert len(worker.schema_paths) == 2
-        assert len(set(worker.schema_paths)) == 1
-        assert worker.memory_calls == 0
-    if no_review:
-        assert "Глава\n\nПеревод abcdefghij" in paths.output_txt_path("ru").read_text(
-            encoding="utf-8"
-        )
-        assert paths.glossary_path.read_text(encoding="utf-8") == ""
-        assert meta["overrides_sha256"] == store.compute_overrides_sha256(paths.overrides_path)
-    else:
-        assert not paths.glossary_path.exists()
+    assert result.published is True
+    assert paths.output_txt_path("ru").exists()
+    assert len(worker.schema_paths) == (4 if no_review else 6)
+    assert len(set(worker.schema_paths)) == 2
+    assert worker.memory_calls == 2
+    assert worker.proofread_calls == (0 if no_review else 2)
+    assert "Глава\n\nПеревод abcdefghij" in paths.output_txt_path("ru").read_text(encoding="utf-8")
+    assert paths.glossary_path.read_text(encoding="utf-8") == ""
+    assert meta["overrides_sha256"] == store.compute_overrides_sha256(paths.overrides_path)
 
 
 @pytest.mark.parametrize("failures", [2, 3])
@@ -532,7 +540,7 @@ def test_locked_export_target_keeps_chapter_and_continues(tmp_path, monkeypatch)
     assert read_row(paths, "chapters", "WHERE chapter_num = 1")["final_prose"] is not None
 
 
-def test_tx1_default_mode_does_not_write_char_ratio_diagnostic(tmp_path):
+def test_default_pipeline_writes_char_ratio_diagnostic_on_tx2_final_commit(tmp_path):
     from retranslator.runner import translate_chapter
 
     paths = make_book(tmp_path, count=4)
@@ -557,8 +565,14 @@ def test_tx1_default_mode_does_not_write_char_ratio_diagnostic(tmp_path):
             target_lang="ru",
             no_review=False,
         )
-    assert result.diagnostic is None
-    assert review_rows(paths) == []
+    assert result.diagnostic is not None
+    rows = review_rows(paths)
+    assert len(rows) == 1
+    assert rows[0]["chapter_num"] == 4
+    assert rows[0]["issue_type"] == "char_ratio_outlier"
+    chapter = read_row(paths, "chapters", "WHERE chapter_num = 4")
+    assert chapter["proofread_status"] == "completed"
+    assert chapter["draft_prose"] is not None
 
 
 def test_locked_export_target_leaves_newer_content_unpublished(tmp_path, monkeypatch, caplog):
@@ -596,12 +610,20 @@ def test_translate_uses_cheap_model_for_alignment_and_persists_settings(tmp_path
         run_translation(
             paths.book_path,
             translation_model="provider/draft-model:high",
+            editor_model="provider/editor-model:high",
             cheap_model="provider/cheap-model:low",
             client=client,
         )
     meta = read_row(paths, "book_meta")
-    assert worker.models == ["provider/draft-model:high", "provider/cheap-model:low"]
+    assert worker.models == [
+        "provider/draft-model:high",
+        "provider/cheap-model:low",
+        "provider/editor-model:high",
+        "provider/cheap-model:low",
+        "provider/cheap-model:low",
+    ]
     assert meta["translation_model"] == "provider/draft-model:high"
+    assert meta["editor_model"] == "provider/editor-model:high"
     assert meta["cheap_model"] == "provider/cheap-model:low"
 
 
@@ -616,13 +638,20 @@ def test_cli_translate_new_book_checkpoints_and_defaults_cheap_model(tmp_path, m
     chapter = read_row(paths, "chapters")
     assert "Translated 1 chapters" in out
     assert meta["translation_model"] == MODEL
+    assert meta["editor_model"] == MODEL
     assert meta["cheap_model"] == MODEL
+    assert meta["editor_input_budget"] == 24_000
+    assert meta["no_review"] == 0
     assert meta["run_state"] == "idle"
-    assert meta["content_version"] == 0
+    assert meta["content_version"] == 1
+    assert meta["published_version"] == 1
     assert chapter["translation_status"] == "translated"
+    assert chapter["proofread_status"] == "completed"
     assert chapter["draft_prose"] is not None
-    assert chapter["final_prose"] is None
-    assert not paths.output_txt_path("ru").exists()
+    assert chapter["final_prose"] == chapter["draft_prose"]
+    assert paths.output_txt_path("ru").exists()
+    assert paths.glossary_path.exists()
+    assert "Глава\n\nПеревод abcdefghij" in paths.output_txt_path("ru").read_text(encoding="utf-8")
 
 
 def test_cli_translate_no_review_publishes_and_logs_advisory(tmp_path, monkeypatch, capsys):
@@ -760,7 +789,7 @@ def test_default_sectioning_balances_cjk_chapter_with_heading_and_preceding_cap(
     assert json.loads(chapter["draft_prose"]) == [
         "Перевод " + paragraph for paragraph in paragraphs
     ]
-    rows = calibration_rows(paths)
+    rows = [row for row in calibration_rows(paths) if row["role"] == "draft"]
     assert len(rows) == 2
     assert all(row["source_units"] == pytest.approx(600.0) for row in rows)
     assert all(row["reported_output_tokens"] == 12 for row in rows)
@@ -798,7 +827,7 @@ def test_calibration_lifecycle_tightens_cap_and_records_committed_draft_sections
     assert [len(group) for group in groups] == [2, 2, 4]
     assert [len(payload.findall("./source/paragraph")) for payload in groups[2]] == [3, 3, 3, 3]
 
-    rows = calibration_rows(paths)
+    rows = [row for row in calibration_rows(paths) if row["role"] == "draft"]
     assert len(rows) == 8
     assert all(row["model_id"] == MODEL and row["role"] == "draft" for row in rows)
     assert [row["source_units"] for row in rows[:4]] == pytest.approx([600.0] * 4)
@@ -832,10 +861,13 @@ def test_calibration_samples_isolated_by_model_and_role(tmp_path):
 
     assert len(draft_payloads(worker)) == 2
     rows = calibration_rows(paths)
-    assert len(rows) == 8
     new_rows = rows[6:]
-    assert all(row["model_id"] == MODEL and row["role"] == "draft" for row in new_rows)
-    assert [row["source_units"] for row in new_rows] == pytest.approx([600.0, 600.0])
+    new_draft = [row for row in new_rows if row["role"] == "draft"]
+    new_edit = [row for row in new_rows if row["role"] == "edit"]
+    assert all(row["model_id"] == MODEL for row in new_draft)
+    assert [row["source_units"] for row in new_draft] == pytest.approx([600.0, 600.0])
+    assert len(new_edit) == 10
+    assert all(row["model_id"] == MODEL and row["role"] == "edit" for row in new_edit)
 
 
 @pytest.mark.parametrize("tokens", [None, 0])
@@ -908,7 +940,7 @@ def test_length_truncation_halves_recursively_without_retrying_original_size(tmp
     assert json.loads(chapter["draft_prose"]) == [
         "Перевод " + paragraph for paragraph in paragraphs
     ]
-    rows = calibration_rows(paths)
+    rows = [row for row in calibration_rows(paths) if row["role"] == "draft"]
     assert [row["source_units"] for row in rows] == pytest.approx([2.5, 2.5, 5.0])
 
 
@@ -955,7 +987,7 @@ def test_alignment_retry_after_halving_redrafts_only_offending_live_section(tmp_
     assert worker.drafts[paragraphs] == 1
     assert worker.drafts[paragraphs[:2]] == 1
     assert worker.drafts[paragraphs[2:]] == 2
-    assert worker.alignment_calls == 2
+    assert worker.alignment_calls == 3
     retried_payload = draft_payloads(worker)[3]
     assert retried_payload.find("source/chapter_heading") is None
     assert [node.text for node in retried_payload.findall("./preceding_draft/paragraph")] == [
@@ -990,7 +1022,7 @@ def test_runner_falls_back_to_section_level_alignment_on_input_budget_overflow(t
 
     assert result.paragraph_count == 12
     assert len(draft_payloads(worker)) == 2
-    assert worker.alignment_calls == 2
+    assert worker.alignment_calls == 4
     chapter = read_row(paths, "chapters")
     prose = json.loads(chapter["draft_prose"])
     alignment_data = json.loads(chapter["draft_alignment"])
@@ -1013,9 +1045,9 @@ def test_runner_falls_back_to_section_level_alignment_on_input_budget_overflow(t
         for line in (paths.logs_dir / "runner.log").read_text(encoding="utf-8").splitlines()
     ]
     fallbacks = [record for record in records if record["outcome"] == "section_level_fallback"]
-    assert len(fallbacks) == 1
-    assert fallbacks[0]["reason"] == "input_budget"
-    assert fallbacks[0]["section_count"] == 2
+    assert len(fallbacks) == 2
+    assert all(record["reason"] == "input_budget" for record in fallbacks)
+    assert all(record["section_count"] == 2 for record in fallbacks)
 
 
 def test_runner_falls_back_to_section_level_alignment_on_chapter_truncation(tmp_path):
@@ -1029,7 +1061,7 @@ def test_runner_falls_back_to_section_level_alignment_on_chapter_truncation(tmp_
 
     assert result.chapters_translated == 1
     assert len(draft_payloads(worker)) == 2
-    assert worker.alignment_calls == 3
+    assert worker.alignment_calls == 4
     chapter = read_row(paths, "chapters")
     alignment_data = json.loads(chapter["draft_alignment"])
     assert [row["source_seq"] for row in alignment_data["alignments"]] == list(range(1, 13))
