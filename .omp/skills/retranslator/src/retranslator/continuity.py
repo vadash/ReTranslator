@@ -8,7 +8,26 @@ from typing import cast
 from xml.etree import ElementTree
 
 from retranslator import get_package_resource
-from retranslator.constants import CHEAP_MODEL_INPUT_BUDGET_TOKENS, DIALOGUE_REGISTERS
+from retranslator.constants import (
+    CHEAP_MODEL_INPUT_BUDGET_TOKENS,
+    CONTINUITY_ALPHA_STEM_MIN_TOKEN_LENGTH,
+    CONTINUITY_ALPHA_STEM_MIN_TOKENS,
+    CONTINUITY_CJK_STEM_MIN_LENGTH,
+    CONTINUITY_CJK_STEM_PREFIX_LENGTH,
+    CONTINUITY_EXPLICIT_ADDRESS_WINDOW_CHARS,
+    CONTINUITY_INFLECTION_MIN_CANONICAL_LENGTH,
+    CONTINUITY_INFLECTION_PREFIX_SLACK,
+    CONTINUITY_INFLECTION_SUFFIX_MARGIN,
+    CONTINUITY_LOOSE_PREFIX_MIN,
+    CONTINUITY_LOOSE_PREFIX_SLACK,
+    CONTINUITY_PAUSE_MIN_NAME_LENGTH,
+    CONTINUITY_PRIOR_EVIDENCE_LIMIT,
+    CONTINUITY_RELATED_ALLOWANCE_DIVISOR,
+    CONTINUITY_RELATED_ALLOWANCE_MIN,
+    CONTINUITY_RELATED_PREFIX_MIN,
+    DIALOGUE_REGISTERS,
+    FOCUSED_REVIEW_PAYLOAD_TRUNCATION_CHARS,
+)
 from retranslator.contracts import (
     AlignmentOut,
     DialogueRegister,
@@ -22,6 +41,7 @@ from retranslator.contracts import (
 from retranslator.export import load_glossary_overrides, normalize_source_key
 from retranslator.glossary import (
     clean_optional_text,
+    contains_cjk,
     load_alias_records,
     load_glossary_records,
     match_terms_in_text,
@@ -30,24 +50,14 @@ from retranslator.omp_client import OmpClient
 from retranslator.sectioning import estimate_tokens
 from retranslator.translation import SourceParagraph, is_russian_target
 
-_CJK_RANGES = (
-    (0x3000, 0x303F),
-    (0x3040, 0x30FF),
-    (0x31F0, 0x31FF),
-    (0x3400, 0x4DBF),
-    (0x4E00, 0x9FFF),
-    (0xAC00, 0xD7AF),
-    (0xF900, 0xFAFF),
-    (0xFF00, 0xFFEF),
-    (0x20000, 0x2FA1F),
-)
 _SOURCE_PAUSE_PATTERN = r"(?:\s*(?:…+|\.{2,}|·{2,}|--)\s*)"
 _TARGET_PAUSE_RE = re.compile(r"(?:…+|\.{2,}|·{2,}|--)")
 _TOKEN_RE = re.compile(r"[^\W_]+(?:['’-][^\W_]+)*", re.UNICODE)
 _EXPLICIT_ADDRESS_CHANGE_PATTERNS = (
     re.compile(
-        r"(?:перейд[её]м?|переход[иь]|обращайся|говори|называй|зови)"
-        r"[^.!?…]{0,40}(?:на\s+)?[«\"']?(?:ты|вы)[»\"']?",
+        rf"(?:перейд[её]м?|переход[иь]|обращайся|говори|называй|зови)"
+        rf"[^.!?…]{{0,{CONTINUITY_EXPLICIT_ADDRESS_WINDOW_CHARS}}}"
+        r"(?:на\s+)?[«\"']?(?:ты|вы)[»\"']?",
         re.IGNORECASE,
     ),
     re.compile(r"\bна\s+[«\"']?(?:ты|вы)[»\"']?", re.IGNORECASE),
@@ -181,12 +191,6 @@ class ContinuityCheckResult:
 
 def _normalize(value: str) -> str:
     return normalize_source_key(value)
-
-
-def _contains_cjk(text: str) -> bool:
-    return any(
-        any(low <= ord(char) <= high for low, high in _CJK_RANGES) for char in text
-    )
 
 
 def _lookup_term(evidence: EligibleEvidence, key: str) -> EligibleTerm | None:
@@ -431,12 +435,16 @@ def _is_inflection_of(candidate: str, canonical: str) -> bool:
         return False
     if cand == canon:
         return True
-    if len(canon) <= 2:
+    if len(canon) < CONTINUITY_INFLECTION_MIN_CANONICAL_LENGTH:
         return cand == canon
     if cand.startswith(canon):
-        return len(cand) - len(canon) <= 6
+        return len(cand) - len(canon) <= CONTINUITY_INFLECTION_SUFFIX_MARGIN
     prefix = _common_prefix_length(cand, canon)
-    return prefix >= len(canon) - 1 and len(cand) >= len(canon) and len(cand) - len(canon) <= 6
+    return (
+        prefix >= len(canon) - CONTINUITY_INFLECTION_PREFIX_SLACK
+        and len(cand) >= len(canon)
+        and len(cand) - len(canon) <= CONTINUITY_INFLECTION_SUFFIX_MARGIN
+    )
 
 
 def _is_related_target(candidate: str, canonical: str) -> bool:
@@ -447,9 +455,12 @@ def _is_related_target(candidate: str, canonical: str) -> bool:
     if not cand or not canon:
         return False
     prefix = _common_prefix_length(cand, canon)
-    if prefix < min(2, len(canon)):
+    if prefix < min(CONTINUITY_RELATED_PREFIX_MIN, len(canon)):
         return False
-    allowance = max(2, len(canon) // 3)
+    allowance = max(
+        CONTINUITY_RELATED_ALLOWANCE_MIN,
+        len(canon) // CONTINUITY_RELATED_ALLOWANCE_DIVISOR,
+    )
     return abs(len(cand) - len(canon)) <= allowance and _edit_distance(cand, canon) <= allowance
 
 
@@ -465,14 +476,17 @@ def _loose_token_matches(left: str, right: str) -> bool:
     if left_folded.startswith(right_folded) or right_folded.startswith(left_folded):
         return True
     prefix = _common_prefix_length(left_folded, right_folded)
-    return prefix >= max(3, min(len(left_folded), len(right_folded)) - 2)
+    return prefix >= max(
+        CONTINUITY_LOOSE_PREFIX_MIN,
+        min(len(left_folded), len(right_folded)) - CONTINUITY_LOOSE_PREFIX_SLACK,
+    )
 
 
 def _contains_inflected_rendering(expected: str, text: str) -> bool:
     expected_clean = expected.strip()
     if not expected_clean:
         return True
-    if _contains_cjk(expected_clean):
+    if contains_cjk(expected_clean):
         return expected_clean.casefold() in text.casefold()
     expected_tokens = _tokenize_words(expected_clean)
     if not expected_tokens:
@@ -490,25 +504,20 @@ def _contains_inflected_rendering(expected: str, text: str) -> bool:
     return False
 
 
-def _renderings_equivalent(left: str, right: str) -> bool:
-    if _normalize(left) == _normalize(right):
-        return True
-    return _contains_inflected_rendering(left, right) or _contains_inflected_rendering(
-        right, left
-    )
-
-
 def _term_occurs(text: str, form: str) -> bool:
     return bool(match_terms_in_text(text, [form]))
 
 
 def _stem_for_full_name(source_term: str) -> str | None:
-    if _contains_cjk(source_term):
-        if len(source_term) < 3:
+    if contains_cjk(source_term):
+        if len(source_term) < CONTINUITY_CJK_STEM_MIN_LENGTH:
             return None
-        return source_term[:2]
+        return source_term[:CONTINUITY_CJK_STEM_PREFIX_LENGTH]
     tokens = _tokenize_words(source_term)
-    if len(tokens) < 2 or len(tokens[0]) < 3:
+    if (
+        len(tokens) < CONTINUITY_ALPHA_STEM_MIN_TOKENS
+        or len(tokens[0]) < CONTINUITY_ALPHA_STEM_MIN_TOKEN_LENGTH
+    ):
         return None
     return tokens[0]
 
@@ -594,8 +603,6 @@ def detect_stem_lookback_conflicts(
         full_key = _normalize(full_source)
         eligible = _lookup_term(evidence, full_key)
         provenance = _term_provenance(full_key, eligible, evidence)
-        stem_key = _normalize(stem_source)
-        stem_term = _lookup_term(evidence, stem_key)
         resolved_entity_id = (
             entity_id
             if entity_id is not None
@@ -626,14 +633,12 @@ def detect_stem_lookback_conflicts(
                     full_target_excerpt=full_target_excerpt,
                 )
             )
-            if stem_term is not None:
-                consistent = _renderings_equivalent(stem_term.target_term, expected_target)
-                observed_target = stem_term.target_term
-            else:
-                consistent = _contains_inflected_rendering(
-                    expected_target, earlier_target_excerpt
-                )
-                observed_target = earlier_target_excerpt
+            consistent = any(
+                candidate.strip()
+                and _contains_inflected_rendering(candidate, earlier_target_excerpt)
+                for candidate in (expected_target, full_target_excerpt)
+            )
+            observed_target = earlier_target_excerpt
             if consistent:
                 continue
             counter += 1
@@ -689,9 +694,9 @@ def _canonical_name_pairs(
 
 
 def _find_source_pause_occurrences(text: str, name: str) -> list[tuple[int, int]]:
-    if len(name) < 2 or not name.strip():
+    if len(name) < CONTINUITY_PAUSE_MIN_NAME_LENGTH or not name.strip():
         return []
-    cjk = _contains_cjk(name)
+    cjk = contains_cjk(name)
     prefix_boundary = "" if cjk else r"(?<![A-Za-z0-9_])"
     suffix_boundary = "" if cjk else r"(?![A-Za-z0-9_])"
     spans: list[tuple[int, int]] = []
@@ -848,12 +853,44 @@ def _collect_prior_dialogue(evidence: EligibleEvidence) -> list[EligibleDialogue
     return records
 
 
+def _scene_paragraphs_for_seqs(
+    source_paragraphs: Sequence[SourceParagraph],
+    seqs: Sequence[int],
+) -> list[SourceParagraph]:
+    index_by_seq = {
+        paragraph.seq: index for index, paragraph in enumerate(source_paragraphs)
+    }
+    selected: set[int] = set()
+    for seq in seqs:
+        index = index_by_seq.get(seq)
+        if index is None:
+            continue
+        start = index
+        while start > 0 and not source_paragraphs[start - 1].is_scene_break:
+            start -= 1
+        end = index
+        while (
+            end + 1 < len(source_paragraphs)
+            and not source_paragraphs[end + 1].is_scene_break
+        ):
+            end += 1
+        for scene_index in range(start, end + 1):
+            if not source_paragraphs[scene_index].is_scene_break:
+                selected.add(scene_index)
+    return [source_paragraphs[index] for index in sorted(selected)]
+
+
 def _has_explicit_address_change(
     source_paragraphs: Sequence[SourceParagraph],
+    source_seqs: Sequence[int],
     record_excerpt: str,
 ) -> bool:
-    texts = [record_excerpt, *(paragraph.text for paragraph in source_paragraphs)]
-    for text in texts:
+    scene_paragraphs = _scene_paragraphs_for_seqs(source_paragraphs, source_seqs)
+    if not source_seqs and not any(
+        paragraph.is_scene_break for paragraph in source_paragraphs
+    ):
+        scene_paragraphs = list(source_paragraphs)
+    for text in (record_excerpt, *(paragraph.text for paragraph in scene_paragraphs)):
         if any(pattern.search(text) for pattern in _EXPLICIT_ADDRESS_CHANGE_PATTERNS):
             return True
     return False
@@ -1016,10 +1053,10 @@ def detect_register_conflicts(
             continue
         matched_prior.sort(key=lambda item: item.chapter_num, reverse=True)
         latest = matched_prior[0]
-        if _has_explicit_address_change(source_paragraphs, record.source_excerpt):
-            continue
-
         source_seqs = _find_source_seqs_for_dialogue(source_paragraphs, record)
+        explicit_address_change = _has_explicit_address_change(
+            source_paragraphs, source_seqs, record.source_excerpt
+        )
         target_seqs = tuple(
             dict.fromkeys(
                 seq
@@ -1037,7 +1074,7 @@ def detect_register_conflicts(
                 f"[register={prior.register}]"
                 + (f" [title={prior.title_used}]" if prior.title_used else "")
             )
-            for prior in matched_prior[:3]
+            for prior in matched_prior[:CONTINUITY_PRIOR_EVIDENCE_LIMIT]
         )
         pair_keys = {
             (speaker_key, addressee_key),
@@ -1052,10 +1089,10 @@ def detect_register_conflicts(
             else latest.addressee_entity_id
         )
 
-        if record.register in ("mixed", "unknown") and latest.register in (
-            "ty",
-            "vy",
-            "plural",
+        if (
+            not explicit_address_change
+            and record.register in ("mixed", "unknown")
+            and latest.register in ("ty", "vy", "plural")
         ):
             findings.append(
                 build_finding(
@@ -1075,10 +1112,10 @@ def detect_register_conflicts(
                     ),
                 )
             )
-            continue
 
         if (
-            latest.register in ("ty", "vy")
+            not explicit_address_change
+            and latest.register in ("ty", "vy")
             and record.register in ("ty", "vy")
             and latest.register != record.register
         ):
@@ -1230,7 +1267,6 @@ def _render_focused_review_payload(
     source_paragraphs: Sequence[SourceParagraph],
     target_paragraphs: Sequence[str],
     max_chars: int | None,
-    evidence: EligibleEvidence | None = None,
 ) -> str:
     root = ElementTree.Element("focused_review_request")
     ElementTree.SubElement(root, "chapter_number").text = str(chapter_num)
@@ -1281,13 +1317,8 @@ def _render_focused_review_payload(
         ElementTree.SubElement(node, "target_excerpt").text = _clip_text(
             finding.target_excerpt, max_chars
         )
-        prior_evidence = finding.prior_evidence
-        if not prior_evidence and evidence is not None:
-            eligible = _lookup_term(evidence, _normalize(finding.source_term))
-            if eligible is not None:
-                prior_evidence = f"{eligible.source_term} -> {eligible.target_term}"
         ElementTree.SubElement(node, "prior_target_evidence").text = _clip_text(
-            prior_evidence, max_chars
+            finding.prior_evidence, max_chars
         )
     ElementTree.indent(root)
     return ElementTree.tostring(root, encoding="unicode")
@@ -1301,7 +1332,6 @@ def build_focused_review_payload(
     source_paragraphs: Sequence[SourceParagraph],
     target_paragraphs: Sequence[str],
     input_budget: int = CHEAP_MODEL_INPUT_BUDGET_TOKENS,
-    evidence: EligibleEvidence | None = None,
 ) -> str:
     if input_budget <= 0:
         raise ValueError("input_budget must be greater than zero")
@@ -1312,12 +1342,11 @@ def build_focused_review_payload(
         source_paragraphs=source_paragraphs,
         target_paragraphs=target_paragraphs,
         max_chars=None,
-        evidence=evidence,
     )
     if estimate_tokens(full) <= input_budget:
         return full
     clipped = full
-    for max_chars in (4000, 1500, 600, 200, 80):
+    for max_chars in FOCUSED_REVIEW_PAYLOAD_TRUNCATION_CHARS:
         clipped = _render_focused_review_payload(
             chapter_num=chapter_num,
             target_lang=target_lang,
@@ -1325,7 +1354,6 @@ def build_focused_review_payload(
             source_paragraphs=source_paragraphs,
             target_paragraphs=target_paragraphs,
             max_chars=max_chars,
-            evidence=evidence,
         )
         if estimate_tokens(clipped) <= input_budget:
             return clipped

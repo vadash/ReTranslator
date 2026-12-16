@@ -436,6 +436,90 @@ def test_stem_lookback_passes_consistent_inflected_rendering_and_alphabetic_stem
     assert findings == []
 
 
+def test_stem_lookback_flags_divergent_aligned_rendering_despite_matching_stem_glossary():
+    source = [
+        SourceParagraph(1, "The Silverwatch banners flew.", False),
+        SourceParagraph(2, "Silverwatch Citadel stood.", False),
+    ]
+    target = [
+        "Знамена Серебряного Дозора развевались.",
+        "Цитадель Силвервотч стояла.",
+    ]
+    memory = MemoryOut(
+        terms=[
+            MemoryTerm(
+                source="Silverwatch Citadel",
+                target="Силвервотч",
+                type="organization",
+            )
+        ]
+    )
+    evidence = make_evidence(
+        terms={
+            "silverwatch citadel": term(
+                "Silverwatch Citadel", "Силвервотч", entity_type="organization"
+            ),
+            "silverwatch": term(
+                "Silverwatch", "Силвервотч", entity_type="organization"
+            ),
+        }
+    )
+
+    links, findings = detect_stem_lookback_conflicts(
+        source_paragraphs=source,
+        target_paragraphs=target,
+        alignment=alignment_for(2),
+        memory=memory,
+        evidence=evidence,
+    )
+
+    assert len(links) == 1
+    assert len(findings) == 1
+    assert findings[0].expected_target == "Силвервотч"
+    assert findings[0].observed_target == target[0]
+
+
+def test_stem_lookback_accepts_matching_aligned_rendering_despite_differing_stem_glossary():
+    source = [
+        SourceParagraph(1, "The Silverwatch banners flew.", False),
+        SourceParagraph(2, "Silverwatch Citadel stood.", False),
+    ]
+    target = [
+        "Знамена Силвервотча развевались.",
+        "Цитадель Силвервотч стояла.",
+    ]
+    memory = MemoryOut(
+        terms=[
+            MemoryTerm(
+                source="Silverwatch Citadel",
+                target="Силвервотч",
+                type="organization",
+            )
+        ]
+    )
+    evidence = make_evidence(
+        terms={
+            "silverwatch citadel": term(
+                "Silverwatch Citadel", "Силвервотч", entity_type="organization"
+            ),
+            "silverwatch": term(
+                "Silverwatch", "Серебряный Дозор", entity_type="organization"
+            ),
+        }
+    )
+
+    links, findings = detect_stem_lookback_conflicts(
+        source_paragraphs=source,
+        target_paragraphs=target,
+        alignment=alignment_for(2),
+        memory=memory,
+        evidence=evidence,
+    )
+
+    assert len(links) == 1
+    assert findings == []
+
+
 @pytest.mark.parametrize(
     ("source_text", "source_term", "target_text", "should_flag"),
     [
@@ -562,6 +646,32 @@ def test_register_tracking_reports_prompt_evidence_provenance_and_respects_expli
     assert findings == []
 
 
+def test_register_tracking_scopes_explicit_address_change_to_current_scene():
+    prior = prior_dialogue(register="vy")
+    current = current_dialogue(register="ty", source_excerpt="Hi")
+    memory = MemoryOut(dialogue_records=[current])
+    evidence = make_evidence(dialogue={("alice", "bob"): (prior,)})
+    source = [
+        SourceParagraph(1, "— Перейдём на «ты», — сказала она.", False),
+        SourceParagraph(2, "***", True),
+        SourceParagraph(3, "Hi", False),
+    ]
+    target = ["— Перейдём на «ты», — сказала она.", "***", "Привет."]
+
+    findings = detect_register_conflicts(
+        chapter_num=3,
+        source_paragraphs=source,
+        target_paragraphs=target,
+        alignment=alignment_for(3),
+        memory=memory,
+        evidence=evidence,
+    )
+
+    assert len(findings) == 1
+    assert findings[0].expected_target == "vy"
+    assert findings[0].observed_target == "ty"
+
+
 def test_register_tracking_keeps_pairs_independent_and_checks_title_and_given_name():
     prior_bob = prior_dialogue(addressee="Bob", addressee_entity_id=2, register="vy")
     prior_carol = prior_dialogue(
@@ -632,6 +742,44 @@ def test_register_tracking_keeps_pairs_independent_and_checks_title_and_given_na
     )
     assert len(name_findings) == 1
     assert "given name" in name_findings[0].reason.casefold()
+
+
+@pytest.mark.parametrize("current_register", ["mixed", "unknown"])
+def test_register_ambiguity_does_not_short_circuit_title_and_given_name_checks(
+    current_register,
+):
+    prior = prior_dialogue(
+        addressee="Müller", addressee_entity_id=2, title_used="Herr", register="vy"
+    )
+    current = current_dialogue(
+        addressee="Schmidt",
+        addressee_canonical="Schmidt",
+        title_used="Doctor",
+        register=current_register,
+        source_excerpt="Herr Schmidt.",
+    )
+    findings = detect_register_conflicts(
+        chapter_num=3,
+        source_paragraphs=[SourceParagraph(1, "Herr Schmidt.", False)],
+        target_paragraphs=["Господин Шмидт."],
+        alignment=alignment_for(1),
+        memory=MemoryOut(dialogue_records=[current]),
+        evidence=make_evidence(
+            dialogue={("alice", "müller"): (prior,)},
+            terms={
+                "müller": term("Müller", "Мюллер", entity_type="character", entity_id=2),
+                "schmidt": term(
+                    "Schmidt", "Шмидт", entity_type="character", entity_id=2
+                ),
+            },
+        ),
+    )
+
+    reasons = [finding.reason.casefold() for finding in findings]
+    assert len(findings) == 3
+    assert any("ambigu" in reason for reason in reasons)
+    assert any("title" in reason for reason in reasons)
+    assert any("given name" in reason for reason in reasons)
 
 
 def test_q140_filter_drops_out_of_range_and_valid_rosenthal_dialogue_punctuation():

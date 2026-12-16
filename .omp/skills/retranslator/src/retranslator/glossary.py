@@ -142,7 +142,7 @@ def _in_cjk_ranges(code_point: int) -> bool:
     return any(low <= code_point <= high for low, high in _CJK_RANGES)
 
 
-def _contains_cjk(text: str) -> bool:
+def contains_cjk(text: str) -> bool:
     return any(_in_cjk_ranges(ord(char)) for char in text)
 
 
@@ -203,7 +203,7 @@ def match_terms_in_text(text: str, candidates: Sequence[str]) -> list[str]:
         if not form or form in seen_forms:
             continue
         seen_forms.add(form)
-        if _contains_cjk(form):
+        if contains_cjk(form):
             entries.append((len(form), form, re.escape(form)))
             continue
         for variant in _english_surface_variants(form):
