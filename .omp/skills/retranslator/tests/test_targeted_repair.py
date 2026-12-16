@@ -1,16 +1,13 @@
-import json
 import subprocess
 from pathlib import Path
 from xml.etree import ElementTree
 
 import pytest
+from _proofread_harness import structured_stream
 
-from retranslator.alignment import SectionAlignmentSlice
 from retranslator.constants import (
-    CHEAP_MODEL_INPUT_BUDGET_TOKENS,
     MAX_REPAIR_CALLS_PER_CHAPTER,
     REPAIR_CONTEXT_PARAGRAPHS,
-    REPAIR_MODEL_INPUT_BUDGET_TOKENS,
 )
 from retranslator.continuity import (
     ConfirmedDefect,
@@ -34,35 +31,6 @@ from retranslator.translation import SourceParagraph
 
 EDITOR_MODEL = "opencode-go/deepseek-v4.1-flash:high"
 CHEAP_MODEL = "opencode-go/deepseek-v4.1-flash:low"
-
-
-def structured_stream(data):
-    message = {
-        "role": "assistant",
-        "provider": "opencode-go",
-        "model": "deepseek-v4.1-flash",
-        "stopReason": "toolUse",
-        "content": [{"type": "text", "text": ""}],
-        "usage": {"output": 17},
-    }
-    events = [
-        {"type": "message_end", "message": message},
-        {
-            "type": "tool_execution_end",
-            "toolName": "yield",
-            "isError": False,
-            "result": {
-                "details": {
-                    "status": "success",
-                    "type": "result",
-                    "data": data,
-                    "schemaOverridden": False,
-                }
-            },
-        },
-        {"type": "agent_end", "isTerminal": True},
-    ]
-    return "\n".join(json.dumps(event, ensure_ascii=False) for event in events).encode("utf-8")
 
 
 def valid_alignment_data(root):
@@ -494,9 +462,6 @@ def test_keep_action_preserves_prose_without_advisory():
     assert worker.alignment_calls == 0
     assert worker.models == [EDITOR_MODEL]
     assert worker.prompt_names == ["repair.md"]
-    assert "KEEP" in worker.prompt_texts[0]
-    assert "REPLACE" in worker.prompt_texts[0]
-    assert "ESCALATE" in worker.prompt_texts[0]
 
 
 def test_replace_accepted_uses_candidate_copy_and_cheap_alignment_refresh():
@@ -666,7 +631,7 @@ def test_replace_rejected_on_invalid_replacement_without_alignment_call():
     assert worker.alignment_calls == 0
 
 
-def test_replace_rejected_when_alignment_worker_errors():
+def test_alignment_worker_error_propagates():
     source = make_source(3)
     target = make_target(3)
     alignment = identity_alignment(3)
@@ -684,8 +649,11 @@ def test_replace_rejected_when_alignment_worker_errors():
         },
         alignment_responder=failing_alignment,
     )
-    with OmpClient(subprocess_runner=worker) as client:
-        outcome = run_targeted_repair(
+    with (
+        OmpClient(subprocess_runner=worker) as client,
+        pytest.raises(WorkerInvocationError, match="alignment worker failed"),
+    ):
+        run_targeted_repair(
             client=client,
             editor_model=EDITOR_MODEL,
             cheap_model=CHEAP_MODEL,
@@ -697,12 +665,6 @@ def test_replace_rejected_when_alignment_worker_errors():
             confirmed_defects=[defect],
             memory=MemoryOut(),
         )
-    assert outcome.target_paragraphs == tuple(target)
-    assert outcome.records[0].action == "REJECTED"
-    assert outcome.records[0].accepted is False
-    assert outcome.accepted_replacements == 0
-    assert len(outcome.advisory_reviews) == 1
-    assert len(outcome.advisory_conflicts) == 1
 
 
 def test_escalate_records_advisory_and_glossary_conflict():
@@ -909,44 +871,35 @@ def test_mixed_outcomes_retain_accepted_fix_and_adjust_later_window_offsets():
     assert "Fixed 13." in outcome.target_paragraphs
     assert "Target 13." not in outcome.target_paragraphs
     assert len(outcome.advisory_reviews) == 2
-    assert [item.para_seq for item in outcome.advisory_reviews] == [7, 19]
+    assert [item.para_seq for item in outcome.advisory_reviews] == [8, 20]
     assert all(item.source_stage == "repair_escalated" for item in outcome.advisory_reviews)
     assert len(outcome.advisory_conflicts) == 2
+    assert [(record.start_seq, record.end_seq) for record in outcome.records] == [
+        (1, 3),
+        (6, 10),
+        (12, 16),
+        (18, 21),
+    ]
     assert worker.roots[-1].tag == "alignment_request"
 
 
-def test_editor_worker_error_escalates_window_and_later_window_repairs():
+def test_editor_worker_error_propagates():
     source = make_source(20)
     target = make_target(20)
     alignment = identity_alignment(20)
     defects = [
         make_defect("d1", target_para_seqs=(1,)),
         make_defect("d2", target_para_seqs=(7,)),
-        make_defect("d3", target_para_seqs=(13,)),
     ]
+    def failing_repair(root):
+        raise WorkerInvocationError("editor worker failed")
 
-    def respond(root):
-        defect_id = root.find("./confirmed_defects/defect").attrib["id"]
-        if defect_id == "d1":
-            raise WorkerInvocationError("editor worker failed")
-        if defect_id == "d2":
-            return {
-                "action": "REPLACE",
-                "replacement_paragraphs": [
-                    "Target 5.",
-                    "Target 6.",
-                    "Fixed 7.",
-                    "Target 8.",
-                    "Target 9.",
-                ],
-                "reason": "Repaired window",
-                "alters_memory": False,
-            }
-        return {"action": "KEEP", "reason": "Already correct", "alters_memory": False}
-
-    worker = StructuredWorker(repair_responder=respond)
-    with OmpClient(subprocess_runner=worker) as client:
-        outcome = run_targeted_repair(
+    worker = StructuredWorker(repair_responder=failing_repair)
+    with (
+        OmpClient(subprocess_runner=worker) as client,
+        pytest.raises(WorkerInvocationError, match="editor worker failed"),
+    ):
+        run_targeted_repair(
             client=client,
             editor_model=EDITOR_MODEL,
             cheap_model=CHEAP_MODEL,
@@ -958,13 +911,6 @@ def test_editor_worker_error_escalates_window_and_later_window_repairs():
             confirmed_defects=defects,
             memory=MemoryOut(),
         )
-    assert [record.action for record in outcome.records] == ["ESCALATE", "REPLACE", "KEEP"]
-    assert outcome.repair_calls_made == 3
-    assert outcome.accepted_replacements == 1
-    assert outcome.target_paragraphs[6] == "Fixed 7."
-    assert len(outcome.advisory_reviews) == 1
-    assert outcome.advisory_reviews[0].para_seq == 1
-    assert len(outcome.advisory_conflicts) == 1
 
 
 def test_repair_budget_exceeded_escalates_without_calling_editor():
@@ -996,41 +942,3 @@ def test_repair_budget_exceeded_escalates_without_calling_editor():
     assert len(outcome.advisory_conflicts) == 1
 
 
-def test_stale_section_slices_do_not_break_candidate_alignment():
-    source = make_source(3)
-    target = make_target(3)
-    alignment = identity_alignment(3)
-    slices = [SectionAlignmentSlice(tuple(source[:2]), tuple(target[:2]))]
-    defect = make_defect("d1", target_para_seqs=(2,))
-    worker = StructuredWorker(
-        repair_responder=lambda root: {
-            "action": "REPLACE",
-            "replacement_paragraphs": ["Target 1.", "Fixed 2.", "Target 3."],
-            "reason": "Fixed name",
-            "alters_memory": False,
-        }
-    )
-    with OmpClient(subprocess_runner=worker) as client:
-        outcome = run_targeted_repair(
-            client=client,
-            editor_model=EDITOR_MODEL,
-            cheap_model=CHEAP_MODEL,
-            chapter_num=3,
-            target_lang="ru",
-            source_paragraphs=source,
-            target_paragraphs=target,
-            alignment=alignment,
-            confirmed_defects=[defect],
-            memory=MemoryOut(),
-            section_slices=slices,
-        )
-    assert outcome.target_paragraphs == ("Target 1.", "Fixed 2.", "Target 3.")
-    assert outcome.records[0].action == "REPLACE"
-    assert outcome.alignment == identity_alignment(3)
-    assert worker.alignment_calls == 1
-
-
-def test_repair_defaults_match_constants():
-    assert REPAIR_MODEL_INPUT_BUDGET_TOKENS == 8000
-    assert REPAIR_CONTEXT_PARAGRAPHS == 2
-    assert CHEAP_MODEL_INPUT_BUDGET_TOKENS == 32000

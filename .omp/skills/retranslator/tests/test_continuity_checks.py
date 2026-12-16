@@ -1,10 +1,10 @@
-import json
 import subprocess
 from contextlib import closing
 from pathlib import Path
 from xml.etree import ElementTree
 
 import pytest
+from _proofread_harness import structured_stream
 from pydantic import ValidationError
 
 from retranslator import store
@@ -41,35 +41,6 @@ from retranslator.sectioning import estimate_tokens
 from retranslator.translation import SourceParagraph
 
 MODEL = "opencode-go/deepseek-v4.1-flash:high"
-
-
-def structured_stream(data):
-    message = {
-        "role": "assistant",
-        "provider": "opencode-go",
-        "model": "deepseek-v4.1-flash",
-        "stopReason": "toolUse",
-        "content": [{"type": "text", "text": ""}],
-        "usage": {"output": 17},
-    }
-    events = [
-        {"type": "message_end", "message": message},
-        {
-            "type": "tool_execution_end",
-            "toolName": "yield",
-            "isError": False,
-            "result": {
-                "details": {
-                    "status": "success",
-                    "type": "result",
-                    "data": data,
-                    "schemaOverridden": False,
-                }
-            },
-        },
-        {"type": "agent_end", "isTerminal": True},
-    ]
-    return "\n".join(json.dumps(event, ensure_ascii=False) for event in events).encode("utf-8")
 
 
 class StructuredWorker:

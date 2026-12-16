@@ -7,11 +7,7 @@ from typing import Literal
 from xml.etree import ElementTree
 
 from retranslator import get_package_resource
-from retranslator.alignment import (
-    AlignmentInvariantError,
-    SectionAlignmentSlice,
-    align_chapter,
-)
+from retranslator.alignment import AlignmentInvariantError, align_chapter
 from retranslator.constants import (
     CHEAP_MODEL_INPUT_BUDGET_TOKENS,
     MAX_REPAIR_CALLS_PER_CHAPTER,
@@ -29,7 +25,7 @@ from retranslator.continuity import (
 from retranslator.contracts import AlignmentOut, MemoryOut, RepairOut
 from retranslator.export import normalize_source_key
 from retranslator.glossary import match_terms_in_text
-from retranslator.omp_client import OmpClient, WorkerError
+from retranslator.omp_client import OmpClient
 from retranslator.sectioning import estimate_tokens
 from retranslator.translation import SourceParagraph
 
@@ -426,6 +422,31 @@ def _replacement_alters_memory(
     return any(old_text.count(form) != new_text.count(form) for form in forms)
 
 
+def _record_advisory_window(
+    *,
+    records: list[WindowRepairRecord],
+    advisory_reviews: list[AdvisoryReviewItem],
+    advisory_conflicts: list[AdvisoryConflictItem],
+    window: RepairWindow,
+    action: RecordAction,
+    reason: str,
+) -> None:
+    records.append(
+        WindowRepairRecord(
+            window_index=window.window_index,
+            start_seq=window.start_seq,
+            end_seq=window.end_seq,
+            action=action,
+            accepted=False,
+            reason=reason,
+            defect_ids=tuple(defect.defect_id for defect in window.defects),
+        )
+    )
+    reviews, conflicts = _advisory_items(window.defects, reason=reason)
+    advisory_reviews.extend(reviews)
+    advisory_conflicts.extend(conflicts)
+
+
 def run_targeted_repair(
     *,
     client: OmpClient,
@@ -439,7 +460,6 @@ def run_targeted_repair(
     confirmed_defects: Sequence[ConfirmedDefect],
     memory: MemoryOut,
     evidence: EligibleEvidence | None = None,
-    section_slices: Sequence[SectionAlignmentSlice] = (),
     repair_input_budget: int = REPAIR_MODEL_INPUT_BUDGET_TOKENS,
     alignment_input_budget: int = CHEAP_MODEL_INPUT_BUDGET_TOKENS,
     context_paragraphs: int = REPAIR_CONTEXT_PARAGRAPHS,
@@ -470,47 +490,37 @@ def run_targeted_repair(
     repair_calls_made = 0
     accepted_replacements = 0
     needs_memory_refresh = False
-    # section_slices partition the pre-repair paragraph indices and become stale after a splice.
-    _ = section_slices
 
     with as_file(get_package_resource("prompts", "repair.md")) as prompt_path:
         for window in windows:
-            defect_ids = tuple(defect.defect_id for defect in window.defects)
-            if repair_calls_made >= max_repair_calls:
-                reason = (
-                    f"Repair call cap of {max_repair_calls} reached for this chapter"
-                )
-                records.append(
-                    WindowRepairRecord(
-                        window_index=window.window_index,
-                        start_seq=window.start_seq,
-                        end_seq=window.end_seq,
-                        action="CAPPED",
-                        accepted=False,
-                        reason=reason,
-                        defect_ids=defect_ids,
-                    )
-                )
-                reviews, conflicts = _advisory_items(window.defects, reason=reason)
-                advisory_reviews.extend(reviews)
-                advisory_conflicts.extend(conflicts)
-                continue
-
-            adjusted_start = window.start_seq + offset_delta
-            adjusted_end = window.end_seq + offset_delta
-            payload_window = RepairWindow(
+            shifted_window = RepairWindow(
                 window_index=window.window_index,
-                start_seq=adjusted_start,
-                end_seq=adjusted_end,
+                start_seq=window.start_seq + offset_delta,
+                end_seq=window.end_seq + offset_delta,
                 defects=tuple(
                     _shift_defect(defect, offset_delta) for defect in window.defects
                 ),
             )
+            defect_ids = tuple(defect.defect_id for defect in shifted_window.defects)
+            if repair_calls_made >= max_repair_calls:
+                reason = (
+                    f"Repair call cap of {max_repair_calls} reached for this chapter"
+                )
+                _record_advisory_window(
+                    records=records,
+                    advisory_reviews=advisory_reviews,
+                    advisory_conflicts=advisory_conflicts,
+                    window=shifted_window,
+                    action="CAPPED",
+                    reason=reason,
+                )
+                continue
+
             try:
                 payload = build_repair_user_payload(
                     chapter_num=chapter_num,
                     target_lang=target_lang,
-                    window=payload_window,
+                    window=shifted_window,
                     source_paragraphs=source_paragraphs,
                     target_paragraphs=current_targets,
                     alignment=current_alignment,
@@ -519,56 +529,32 @@ def run_targeted_repair(
                 )
             except RepairBudgetExceededError as exc:
                 reason = f"Repair request exceeded input budget: {exc}"
-                records.append(
-                    WindowRepairRecord(
-                        window_index=window.window_index,
-                        start_seq=window.start_seq,
-                        end_seq=window.end_seq,
-                        action="ESCALATE",
-                        accepted=False,
-                        reason=reason,
-                        defect_ids=defect_ids,
-                    )
+                _record_advisory_window(
+                    records=records,
+                    advisory_reviews=advisory_reviews,
+                    advisory_conflicts=advisory_conflicts,
+                    window=shifted_window,
+                    action="ESCALATE",
+                    reason=reason,
                 )
-                reviews, conflicts = _advisory_items(window.defects, reason=reason)
-                advisory_reviews.extend(reviews)
-                advisory_conflicts.extend(conflicts)
                 continue
 
             repair_calls_made += 1
-            try:
-                result = client.call_structured(
-                    model_selector=editor_model,
-                    system_prompt_path=prompt_path,
-                    user_prompt=payload,
-                    schema_model=RepairOut,
-                    stage="repair",
-                )
-            except WorkerError as exc:
-                reason = f"Repair worker failed: {exc}"
-                records.append(
-                    WindowRepairRecord(
-                        window_index=window.window_index,
-                        start_seq=window.start_seq,
-                        end_seq=window.end_seq,
-                        action="ESCALATE",
-                        accepted=False,
-                        reason=reason,
-                        defect_ids=defect_ids,
-                    )
-                )
-                reviews, conflicts = _advisory_items(window.defects, reason=reason)
-                advisory_reviews.extend(reviews)
-                advisory_conflicts.extend(conflicts)
-                continue
+            result = client.call_structured(
+                model_selector=editor_model,
+                system_prompt_path=prompt_path,
+                user_prompt=payload,
+                schema_model=RepairOut,
+                stage="repair",
+            )
 
             repair_out = result.data
             if repair_out.action == "KEEP":
                 records.append(
                     WindowRepairRecord(
-                        window_index=window.window_index,
-                        start_seq=window.start_seq,
-                        end_seq=window.end_seq,
+                        window_index=shifted_window.window_index,
+                        start_seq=shifted_window.start_seq,
+                        end_seq=shifted_window.end_seq,
                         action="KEEP",
                         accepted=True,
                         reason=repair_out.reason,
@@ -577,21 +563,14 @@ def run_targeted_repair(
                 )
                 continue
             if repair_out.action == "ESCALATE":
-                reason = repair_out.reason
-                records.append(
-                    WindowRepairRecord(
-                        window_index=window.window_index,
-                        start_seq=window.start_seq,
-                        end_seq=window.end_seq,
-                        action="ESCALATE",
-                        accepted=False,
-                        reason=reason,
-                        defect_ids=defect_ids,
-                    )
+                _record_advisory_window(
+                    records=records,
+                    advisory_reviews=advisory_reviews,
+                    advisory_conflicts=advisory_conflicts,
+                    window=shifted_window,
+                    action="ESCALATE",
+                    reason=repair_out.reason,
                 )
-                reviews, conflicts = _advisory_items(window.defects, reason=reason)
-                advisory_reviews.extend(reviews)
-                advisory_conflicts.extend(conflicts)
                 continue
 
             replacement = list(repair_out.replacement_paragraphs)
@@ -599,21 +578,17 @@ def run_targeted_repair(
                 reason = (
                     "Rejected replacement: replacement_paragraphs must be non-empty paragraphs"
                 )
-                records.append(
-                    WindowRepairRecord(
-                        window_index=window.window_index,
-                        start_seq=window.start_seq,
-                        end_seq=window.end_seq,
-                        action="REJECTED",
-                        accepted=False,
-                        reason=reason,
-                        defect_ids=defect_ids,
-                    )
+                _record_advisory_window(
+                    records=records,
+                    advisory_reviews=advisory_reviews,
+                    advisory_conflicts=advisory_conflicts,
+                    window=shifted_window,
+                    action="REJECTED",
+                    reason=reason,
                 )
-                reviews, conflicts = _advisory_items(window.defects, reason=reason)
-                advisory_reviews.extend(reviews)
-                advisory_conflicts.extend(conflicts)
                 continue
+            adjusted_start = shifted_window.start_seq
+            adjusted_end = shifted_window.end_seq
             if (
                 adjusted_start < 1
                 or adjusted_end > len(current_targets)
@@ -623,20 +598,14 @@ def run_targeted_repair(
                     f"Rejected replacement: window {adjusted_start}..{adjusted_end} "
                     "is outside the chapter paragraphs"
                 )
-                records.append(
-                    WindowRepairRecord(
-                        window_index=window.window_index,
-                        start_seq=window.start_seq,
-                        end_seq=window.end_seq,
-                        action="REJECTED",
-                        accepted=False,
-                        reason=reason,
-                        defect_ids=defect_ids,
-                    )
+                _record_advisory_window(
+                    records=records,
+                    advisory_reviews=advisory_reviews,
+                    advisory_conflicts=advisory_conflicts,
+                    window=shifted_window,
+                    action="REJECTED",
+                    reason=reason,
                 )
-                reviews, conflicts = _advisory_items(window.defects, reason=reason)
-                advisory_reviews.extend(reviews)
-                advisory_conflicts.extend(conflicts)
                 continue
 
             original_segment = current_targets[adjusted_start - 1 : adjusted_end]
@@ -653,22 +622,16 @@ def run_targeted_repair(
                     target_paragraphs=candidate_targets,
                     input_budget=alignment_input_budget,
                 )
-            except (AlignmentInvariantError, WorkerError) as exc:
+            except AlignmentInvariantError as exc:
                 reason = f"Rejected replacement by alignment gate: {exc}"
-                records.append(
-                    WindowRepairRecord(
-                        window_index=window.window_index,
-                        start_seq=window.start_seq,
-                        end_seq=window.end_seq,
-                        action="REJECTED",
-                        accepted=False,
-                        reason=reason,
-                        defect_ids=defect_ids,
-                    )
+                _record_advisory_window(
+                    records=records,
+                    advisory_reviews=advisory_reviews,
+                    advisory_conflicts=advisory_conflicts,
+                    window=shifted_window,
+                    action="REJECTED",
+                    reason=reason,
                 )
-                reviews, conflicts = _advisory_items(window.defects, reason=reason)
-                advisory_reviews.extend(reviews)
-                advisory_conflicts.extend(conflicts)
                 continue
 
             original_length = len(original_segment)
@@ -678,7 +641,7 @@ def run_targeted_repair(
             accepted_replacements += 1
             if _replacement_alters_memory(
                 repair_out=repair_out,
-                defects=window.defects,
+                defects=shifted_window.defects,
                 original_segment=original_segment,
                 replacement=replacement,
                 evidence=evidence,
@@ -687,9 +650,9 @@ def run_targeted_repair(
                 needs_memory_refresh = True
             records.append(
                 WindowRepairRecord(
-                    window_index=window.window_index,
-                    start_seq=window.start_seq,
-                    end_seq=window.end_seq,
+                    window_index=shifted_window.window_index,
+                    start_seq=shifted_window.start_seq,
+                    end_seq=shifted_window.end_seq,
                     action="REPLACE",
                     accepted=True,
                     reason=repair_out.reason,
