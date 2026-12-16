@@ -54,6 +54,10 @@ class WorkspacePaths:
     def glossary_path(self) -> Path:
         return self.workspace_dir / "glossary.tsv"
 
+    @property
+    def logs_dir(self) -> Path:
+        return self.workspace_dir / "logs"
+
     def output_txt_path(self, target_lang: str) -> Path:
         return self.book_path.with_suffix(f".{target_lang}.txt")
 

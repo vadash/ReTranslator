@@ -1,0 +1,16 @@
+retry:
+  enabled: false
+  modelFallback: false
+  usageAwareFallback: false
+contextPromotion:
+  enabled: false
+advisor:
+  enabled: false
+features:
+  unexpectedStopDetection: none
+secrets:
+  enabled: "off"
+compaction:
+  enabled: false
+autolearn:
+  autoContinue: false
