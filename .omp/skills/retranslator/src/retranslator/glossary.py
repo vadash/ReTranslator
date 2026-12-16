@@ -1,12 +1,16 @@
 import re
 import sqlite3
-import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
 from retranslator.contracts import MemoryOut, MemoryTerm
-from retranslator.export import GlossaryRow, load_glossary_overrides, load_style_guide
+from retranslator.export import (
+    GlossaryRow,
+    load_glossary_overrides,
+    load_style_guide,
+    normalize_source_key,
+)
 from retranslator.store import WorkspacePaths
 
 _CJK_RANGES = (
@@ -62,10 +66,6 @@ def load_user_overlays(paths: WorkspacePaths) -> UserOverlays:
     overrides = tuple(load_glossary_overrides(paths.overrides_path))
     style_text = load_style_guide(paths.style_path)
     return UserOverlays(overrides=overrides, style_text=style_text)
-
-
-def _normalize_source_key(source: str) -> str:
-    return " ".join(unicodedata.normalize("NFC", source).split()).casefold()
 
 
 def _optional_text(value: str | None) -> str | None:
@@ -185,7 +185,7 @@ def _load_glossary_records(conn: sqlite3.Connection) -> dict[str, _GlossaryRecor
         "SELECT entity_id, source, target, notes, gender, speech, address_rules "
         "FROM glossary ORDER BY entity_id"
     ):
-        records[_normalize_source_key(source)] = _GlossaryRecord(
+        records[normalize_source_key(source)] = _GlossaryRecord(
             entity_id,
             source,
             target,
@@ -203,7 +203,7 @@ def _load_alias_records(conn: sqlite3.Connection) -> dict[str, _AliasRecord]:
         "SELECT alias_id, entity_id, source_alias, target_alias, link_chapter_num "
         "FROM glossary_aliases ORDER BY alias_id"
     ):
-        records[_normalize_source_key(source_alias)] = _AliasRecord(
+        records[normalize_source_key(source_alias)] = _AliasRecord(
             alias_id,
             entity_id,
             source_alias,
@@ -218,7 +218,7 @@ def _resolve_entity_id(
 ) -> int | None:
     if source is None:
         return None
-    key = _normalize_source_key(source)
+    key = normalize_source_key(source)
     if not key:
         return None
     record = glossary_by_key.get(key)
@@ -286,7 +286,7 @@ def _apply_terms(
         target = term.target.strip()
         if not source or not target:
             continue
-        key = _normalize_source_key(source)
+        key = normalize_source_key(source)
         if key in seen_keys:
             continue
         seen_keys.add(key)
@@ -389,7 +389,7 @@ def _apply_aliases(
         target_alias = alias.target_alias.strip()
         if not source_alias or not target_alias:
             continue
-        key = _normalize_source_key(source_alias)
+        key = normalize_source_key(source_alias)
         if key in seen_keys:
             continue
         seen_keys.add(key)
@@ -398,6 +398,13 @@ def _apply_aliases(
         if existing is not None:
             touched_alias_ids.add(existing.alias_id)
             if target_alias != existing.target_alias:
+                standalone = glossary_by_key.get(key)
+                is_standalone_reveal = (
+                    standalone is not None
+                    and canonical_eid is not None
+                    and standalone.entity_id != canonical_eid
+                    and existing.link_chapter_num == chapter_num
+                )
                 conflict_eid = (
                     existing.entity_id if existing.entity_id is not None else canonical_eid
                 )
@@ -408,7 +415,11 @@ def _apply_aliases(
                     source_term=existing.source_alias,
                     expected_target=existing.target_alias,
                     observed_target=target_alias,
-                    reason="alias_target_mismatch",
+                    reason=(
+                        "alias_reveal_target_mismatch"
+                        if is_standalone_reveal
+                        else "alias_target_mismatch"
+                    ),
                 )
                 conflicts += 1
             if canonical_eid is not None:
@@ -589,15 +600,15 @@ def _prune_alias_orphans(
         "WHERE chapter_num <> ?",
         (chapter_num,),
     ):
-        other_chapter_forms.add(_normalize_source_key(speaker_form))
-        other_chapter_forms.add(_normalize_source_key(addressee_form))
+        other_chapter_forms.add(normalize_source_key(speaker_form))
+        other_chapter_forms.add(normalize_source_key(addressee_form))
     pruned = 0
     for alias_id, source_alias, link_chapter_num in candidates:
         if alias_id in touched_alias_ids:
             continue
         if link_chapter_num is not None and link_chapter_num != chapter_num:
             continue
-        if _normalize_source_key(source_alias) in other_chapter_forms:
+        if normalize_source_key(source_alias) in other_chapter_forms:
             continue
         conn.execute("DELETE FROM glossary_aliases WHERE alias_id = ?", (alias_id,))
         pruned += 1
@@ -640,8 +651,6 @@ def _refresh_seen_stats(conn: sqlite3.Connection) -> None:
         "first_seen_chapter = (SELECT MIN(ce.chapter_num) FROM chapter_entities ce "
         "WHERE ce.entity_id = glossary.entity_id), "
         "last_seen_chapter = (SELECT MAX(ce.chapter_num) FROM chapter_entities ce "
-        "WHERE ce.entity_id = glossary.entity_id) "
-        "WHERE EXISTS (SELECT 1 FROM chapter_entities ce "
         "WHERE ce.entity_id = glossary.entity_id)"
     )
 
@@ -651,7 +660,6 @@ def apply_chapter_memory_replacement(
     *,
     chapter_num: int,
     memory: MemoryOut,
-    overrides: Sequence[GlossaryRow] = (),
     origin: Literal["auto", "seed"] = "auto",
 ) -> MemoryCommitResult:
     """Replace chapter memory idempotently inside the caller's transaction.
@@ -659,7 +667,6 @@ def apply_chapter_memory_replacement(
     Disk overrides are intentionally never written into book.db. Existing glossary
     targets are never overwritten, and Alias mapping ownership links are additive.
     """
-    del overrides
     for table in (
         "character_facts",
         "dialogue_records",

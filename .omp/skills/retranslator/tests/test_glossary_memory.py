@@ -281,15 +281,20 @@ def test_existing_glossary_target_and_profile_are_additive_only(database):
     assert conflict == (alice_id, "Alice", "Алиса", "Элис", "target_mismatch", "open")
 
 
-def test_memory_commit_does_not_write_override_rows_into_database(database):
+def test_memory_commit_does_not_write_override_rows_into_database(database, tmp_path):
     conn, _ = database
-    overrides = [export.GlossaryRow("Alice", "Алиса-переопределение", "character", "override")]
+    paths = store.WorkspacePaths.for_book(tmp_path / "novel.txt")
+    paths.ensure_workspace_dir()
+    paths.overrides_path.write_text(
+        "Alice\tАлиса-переопределение\tcharacter\toverride\n", encoding="utf-8"
+    )
+    overlays = glossary.load_user_overlays(paths)
+    assert overlays.overrides[0].target == "Алиса-переопределение"
 
     _commit(
         conn,
         1,
         MemoryOut(terms=[MemoryTerm(source="Alice", target="Алиса")]),
-        overrides=overrides,
     )
 
     assert conn.execute(
@@ -486,6 +491,27 @@ def test_standalone_glossary_row_revealed_as_alias_stays_untouched(database):
         "alias_reveal_target_mismatch",
     )
 
+    # Recommitting chapter 140 produces the same conflict reason idempotently.
+    _commit(
+        conn,
+        140,
+        MemoryOut(
+            terms=[MemoryTerm(source="Witch", target="Ведьма")],
+            aliases=[
+                MemoryAlias(
+                    source_alias="The Witch",
+                    target_alias="Ведьма-новая",
+                    canonical_source="Witch",
+                )
+            ],
+        ),
+    )
+    recommit_conflict = conn.execute(
+        "SELECT entity_id, expected_target, observed_target, reason "
+        "FROM glossary_conflicts WHERE chapter_num = 140"
+    ).fetchone()
+    assert recommit_conflict == conflict
+
 
 def test_recommit_replaces_chapter_scoped_rows_and_keeps_occurrences_stable(database):
     conn, _ = database
@@ -555,6 +581,27 @@ def test_recommit_replaces_chapter_scoped_rows_and_keeps_occurrences_stable(data
     assert conn.execute(
         "SELECT COUNT(*) FROM chapter_entities WHERE chapter_num = 5"
     ).fetchone() == (1,)
+
+
+def test_recommit_resets_seen_stats_for_preserved_zero_reference_entry(database):
+    conn, _ = database
+    _commit(
+        conn,
+        1,
+        MemoryOut(terms=[MemoryTerm(source="SeedHero", target="Герой")]),
+        origin="seed",
+    )
+    assert conn.execute(
+        "SELECT occurrences, first_seen_chapter, last_seen_chapter "
+        "FROM glossary WHERE source = 'SeedHero'"
+    ).fetchone() == (1, 1, 1)
+
+    _commit(conn, 1, MemoryOut())
+
+    assert conn.execute(
+        "SELECT occurrences, first_seen_chapter, last_seen_chapter "
+        "FROM glossary WHERE source = 'SeedHero'"
+    ).fetchone() == (0, None, None)
 
 
 def test_occurrences_count_active_chapters_and_stay_stable_on_recommit(database):

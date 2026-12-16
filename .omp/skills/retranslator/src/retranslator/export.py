@@ -155,7 +155,7 @@ def atomic_write_text(dest: Path, content: str) -> None:
         raise
 
 
-def _normalize_source_key(source: str) -> str:
+def normalize_source_key(source: str) -> str:
     return " ".join(unicodedata.normalize("NFC", source).split()).casefold()
 
 
@@ -222,7 +222,7 @@ def load_glossary_overrides(overrides_path: Path) -> list[GlossaryRow]:
                 f"unknown entity type {entity_type!r}; expected one of {', '.join(ENTITY_TYPES)}",
             )
         row = GlossaryRow(source, target, entity_type, notes)
-        key = _normalize_source_key(source)
+        key = normalize_source_key(source)
         previous = seen.get(key)
         if previous is not None:
             previous_line, previous_row = previous
@@ -271,7 +271,7 @@ def _read_effective_glossary(
     for source, target, entity_type, notes in conn.execute(
         "SELECT source, target, type, COALESCE(notes, '') FROM glossary ORDER BY entity_id"
     ):
-        key = _normalize_source_key(source)
+        key = normalize_source_key(source)
         entries.setdefault(key, GlossaryRow(source, target, entity_type, notes or ""))
     for source, target, entity_type in conn.execute(
         "SELECT ga.source_alias, ga.target_alias, COALESCE(g.type, 'other') "
@@ -279,13 +279,13 @@ def _read_effective_glossary(
         "LEFT JOIN glossary g ON g.entity_id = ga.entity_id "
         "ORDER BY ga.alias_id"
     ):
-        key = _normalize_source_key(source)
+        key = normalize_source_key(source)
         entries.setdefault(key, GlossaryRow(source, target, entity_type or "other", ""))
     for row in overrides:
-        entries[_normalize_source_key(row.source)] = row
+        entries[normalize_source_key(row.source)] = row
     return sorted(
         entries.values(),
-        key=lambda row: (_normalize_source_key(row.source), row.source),
+        key=lambda row: (normalize_source_key(row.source), row.source),
     )
 
 
