@@ -1,0 +1,312 @@
+import hashlib
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+from retranslator.constants import (
+    CALIBRATION_ROLES,
+    CHAPTER_ORIGINS,
+    CONFLICT_STATUSES,
+    DIALOGUE_REGISTERS,
+    ENTITY_TYPES,
+    GLOSSARY_ORIGINS,
+    PROOFREAD_STATUSES,
+    REVIEW_SEVERITIES,
+    REVIEW_STAGES,
+    REVIEW_STATUSES,
+    RUN_STATES,
+    SAMPLE_STATUSES,
+    SECTION_KINDS,
+    SQLITE_BUSY_TIMEOUT_MS,
+    TRANSLATION_STATUSES,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspacePaths:
+    book_path: Path
+    workspace_dir: Path
+
+    @classmethod
+    def for_book(cls, book_path: Path | str) -> "WorkspacePaths":
+        resolved = Path(book_path).resolve()
+        return cls(resolved, resolved.with_suffix(".retranslator"))
+
+    @property
+    def db_path(self) -> Path:
+        return self.workspace_dir / "book.db"
+
+    @property
+    def style_path(self) -> Path:
+        return self.workspace_dir / "style.md"
+
+    @property
+    def overrides_path(self) -> Path:
+        return self.workspace_dir / "glossary-overrides.tsv"
+
+    @property
+    def prepare_script_path(self) -> Path:
+        return self.workspace_dir / "prepare.py"
+
+    @property
+    def glossary_path(self) -> Path:
+        return self.workspace_dir / "glossary.tsv"
+
+    def output_txt_path(self, target_lang: str) -> Path:
+        return self.book_path.with_suffix(f".{target_lang}.txt")
+
+    def ensure_workspace_dir(self) -> None:
+        self.workspace_dir.mkdir(parents=True, exist_ok=True)
+
+
+def open_writer(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path, autocommit=True)
+    try:
+        mode = conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+        assert mode.lower() == "delete", "journal_mode must be DELETE"
+        conn.execute("PRAGMA synchronous=EXTRA")
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 3, (
+            "synchronous must be EXTRA"
+        )
+        conn.execute("PRAGMA foreign_keys=ON")
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1, (
+            "foreign_keys must be ON"
+        )
+        conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == SQLITE_BUSY_TIMEOUT_MS, (
+            "busy_timeout must match SQLITE_BUSY_TIMEOUT_MS"
+        )
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def open_readonly(db_path: Path) -> sqlite3.Connection:
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, autocommit=True)
+    try:
+        conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == SQLITE_BUSY_TIMEOUT_MS, (
+            "busy_timeout must match SQLITE_BUSY_TIMEOUT_MS"
+        )
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+@contextmanager
+def write_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
+@contextmanager
+def read_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    conn.execute("BEGIN DEFERRED")
+    try:
+        yield conn
+    finally:
+        conn.execute("ROLLBACK")
+
+
+def compute_overrides_sha256(overrides_path: Path) -> str:
+    try:
+        with overrides_path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    except FileNotFoundError:
+        return hashlib.sha256(b"").hexdigest()
+
+
+def _enum_sql(values: tuple[str, ...]) -> str:
+    return "(" + ", ".join(repr(value) for value in values) + ")"
+
+
+_SCHEMA_STATEMENTS = (
+    f"""
+    CREATE TABLE IF NOT EXISTS book_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        title TEXT,
+        author TEXT,
+        source_path TEXT,
+        source_lang TEXT,
+        target_lang TEXT,
+        encoding_report_json TEXT,
+        translation_model TEXT,
+        editor_model TEXT,
+        cheap_model TEXT,
+        input_budget INTEGER,
+        editor_input_budget INTEGER,
+        output_budget INTEGER,
+        active_range TEXT,
+        no_review INTEGER NOT NULL DEFAULT 0 CHECK (no_review IN (0, 1)),
+        auto_approve INTEGER NOT NULL DEFAULT 0 CHECK (auto_approve IN (0, 1)),
+        sample_chapters_json TEXT,
+        sample_status TEXT NOT NULL DEFAULT 'none'
+            CHECK (sample_status IN {_enum_sql(SAMPLE_STATUSES)}),
+        sample_export_complete INTEGER NOT NULL DEFAULT 0
+            CHECK (sample_export_complete IN (0, 1)),
+        run_state TEXT NOT NULL DEFAULT 'idle' CHECK (run_state IN {_enum_sql(RUN_STATES)}),
+        quota_reset_at TEXT,
+        last_error_stage TEXT,
+        last_error_message TEXT,
+        last_error_log_path TEXT,
+        content_version INTEGER NOT NULL DEFAULT 0,
+        published_version INTEGER NOT NULL DEFAULT 0,
+        overrides_sha256 TEXT,
+        chapters_since_backup INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    f"""
+    CREATE TABLE IF NOT EXISTS chapters (
+        chapter_num INTEGER PRIMARY KEY CHECK (chapter_num >= 1),
+        original_heading TEXT NOT NULL,
+        volume_heading TEXT,
+        translated_heading TEXT,
+        section_kind TEXT NOT NULL DEFAULT 'chapter'
+            CHECK (section_kind IN {_enum_sql(SECTION_KINDS)}),
+        origin TEXT NOT NULL DEFAULT 'generated' CHECK (origin IN {_enum_sql(CHAPTER_ORIGINS)}),
+        translation_status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (translation_status IN {_enum_sql(TRANSLATION_STATUSES)}),
+        proofread_status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (proofread_status IN {_enum_sql(PROOFREAD_STATUSES)}),
+        needs_regen INTEGER NOT NULL DEFAULT 0 CHECK (needs_regen IN (0, 1)),
+        draft_prose TEXT,
+        draft_alignment TEXT,
+        final_prose TEXT,
+        final_alignment TEXT,
+        summary_l0 TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS source_paragraphs (
+        chapter_num INTEGER NOT NULL CHECK (chapter_num >= 1) REFERENCES chapters(chapter_num),
+        seq INTEGER NOT NULL CHECK (seq >= 1),
+        text TEXT NOT NULL CHECK (length(text) > 0),
+        is_scene_break INTEGER NOT NULL DEFAULT 0 CHECK (is_scene_break IN (0, 1)),
+        PRIMARY KEY (chapter_num, seq)
+    )
+    """,
+    f"""
+    CREATE TABLE IF NOT EXISTS glossary (
+        entity_id INTEGER PRIMARY KEY,
+        type TEXT NOT NULL CHECK (type IN {_enum_sql(ENTITY_TYPES)}),
+        source TEXT NOT NULL UNIQUE,
+        target TEXT NOT NULL,
+        notes TEXT,
+        gender TEXT,
+        speech TEXT,
+        address_rules TEXT,
+        first_seen_chapter INTEGER,
+        last_seen_chapter INTEGER,
+        occurrences INTEGER NOT NULL DEFAULT 0,
+        origin TEXT NOT NULL DEFAULT 'auto' CHECK (origin IN {_enum_sql(GLOSSARY_ORIGINS)}),
+        origin_chapter_num INTEGER
+    )
+    """,
+    f"""
+    CREATE TABLE IF NOT EXISTS glossary_aliases (
+        alias_id INTEGER PRIMARY KEY,
+        entity_id INTEGER REFERENCES glossary(entity_id),
+        source_alias TEXT NOT NULL UNIQUE,
+        target_alias TEXT NOT NULL,
+        origin TEXT NOT NULL DEFAULT 'auto' CHECK (origin IN {_enum_sql(GLOSSARY_ORIGINS)}),
+        origin_chapter_num INTEGER,
+        link_chapter_num INTEGER
+    )
+    """,
+    f"""
+    CREATE TABLE IF NOT EXISTS character_facts (
+        fact_id INTEGER PRIMARY KEY,
+        entity_id INTEGER NOT NULL REFERENCES glossary(entity_id),
+        chapter_num INTEGER NOT NULL REFERENCES chapters(chapter_num),
+        fact_text TEXT NOT NULL,
+        origin TEXT NOT NULL DEFAULT 'auto' CHECK (origin IN {_enum_sql(GLOSSARY_ORIGINS)})
+    )
+    """,
+    f"""
+    CREATE TABLE IF NOT EXISTS dialogue_records (
+        record_id INTEGER PRIMARY KEY,
+        chapter_num INTEGER NOT NULL REFERENCES chapters(chapter_num),
+        source_speaker_form TEXT NOT NULL,
+        source_addressee_form TEXT NOT NULL,
+        speaker_entity_id INTEGER REFERENCES glossary(entity_id),
+        addressee_entity_id INTEGER REFERENCES glossary(entity_id),
+        register TEXT NOT NULL DEFAULT 'unknown'
+            CHECK (register IN {_enum_sql(DIALOGUE_REGISTERS)}),
+        title_used TEXT,
+        source_excerpt TEXT NOT NULL,
+        russian_excerpt TEXT NOT NULL,
+        origin TEXT NOT NULL DEFAULT 'auto' CHECK (origin IN {_enum_sql(GLOSSARY_ORIGINS)})
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS chapter_entities (
+        chapter_num INTEGER NOT NULL REFERENCES chapters(chapter_num),
+        entity_id INTEGER NOT NULL REFERENCES glossary(entity_id),
+        PRIMARY KEY (chapter_num, entity_id)
+    )
+    """,
+    f"""
+    CREATE TABLE IF NOT EXISTS glossary_conflicts (
+        conflict_id INTEGER PRIMARY KEY,
+        chapter_num INTEGER NOT NULL REFERENCES chapters(chapter_num),
+        entity_id INTEGER REFERENCES glossary(entity_id),
+        source_term TEXT NOT NULL,
+        expected_target TEXT NOT NULL,
+        observed_target TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open' CHECK (status IN {_enum_sql(CONFLICT_STATUSES)})
+    )
+    """,
+    f"""
+    CREATE TABLE IF NOT EXISTS review_queue (
+        issue_id INTEGER PRIMARY KEY,
+        chapter_num INTEGER NOT NULL REFERENCES chapters(chapter_num),
+        para_seq INTEGER CHECK (para_seq IS NULL OR para_seq >= 1),
+        issue_type TEXT NOT NULL,
+        severity TEXT NOT NULL CHECK (severity IN {_enum_sql(REVIEW_SEVERITIES)}),
+        source_stage TEXT NOT NULL CHECK (source_stage IN {_enum_sql(REVIEW_STAGES)}),
+        reason TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open' CHECK (status IN {_enum_sql(REVIEW_STATUSES)})
+    )
+    """,
+    f"""
+    CREATE TABLE IF NOT EXISTS section_calibration (
+        sample_id INTEGER PRIMARY KEY,
+        model_id TEXT NOT NULL,
+        role TEXT NOT NULL CHECK (role IN {_enum_sql(CALIBRATION_ROLES)}),
+        source_units REAL NOT NULL,
+        reported_output_tokens INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    (
+        "CREATE INDEX IF NOT EXISTS idx_character_facts_entity_chapter "
+        "ON character_facts(entity_id, chapter_num)"
+    ),
+    "CREATE INDEX IF NOT EXISTS idx_dialogue_records_chapter ON dialogue_records(chapter_num)",
+    (
+        "CREATE INDEX IF NOT EXISTS idx_dialogue_records_forms "
+        "ON dialogue_records(source_speaker_form, source_addressee_form)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_section_calibration_model_role_sample "
+        "ON section_calibration(model_id, role, sample_id DESC)"
+    ),
+)
+
+
+def init_schema(conn: sqlite3.Connection) -> None:
+    with write_transaction(conn):
+        for statement in _SCHEMA_STATEMENTS:
+            conn.execute(statement)
