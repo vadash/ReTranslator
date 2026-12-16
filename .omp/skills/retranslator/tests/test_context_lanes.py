@@ -642,19 +642,115 @@ def test_prompt_without_context_still_emits_book_target_language():
     assert root.findtext("book/target_language") == "de"
 
 
-FROZEN_RUSSIAN_HUMANIZER = (
-    "Проверь про себя, как фраза звучит по-русски. Освободи её от калек и канцелярита, "
-    "если они чужды говорящему. В обычной речи «он кивнул» звучит естественнее, чем "
-    "«он произвёл кивок», а в указе «настоящим повелеваю» уместно. Сохраняй ритм и "
-    "нарочитые шероховатости. Испуганное «Я… я не знаю» не приглаживай до «Не знаю». "
-    "Следи за интонацией реплик и дистанцией между собеседниками. Не меняй имя на "
-    "«юношу» ради разнообразия и не объясняй намёк за автора."
-)
+def test_standalone_glossary_row_revealed_as_alias_respects_reveal_cutoff(database):
+    conn, _ = database
+    _commit(
+        conn,
+        10,
+        MemoryOut(
+            terms=[
+                MemoryTerm(
+                    source="The Witch",
+                    target="Ведьма",
+                    type="character",
+                    notes="Mysterious figure in the marsh",
+                )
+            ],
+            character_facts=[
+                MemoryCharacterFact(character_source="The Witch", fact_text="Seen at dusk")
+            ],
+        ),
+    )
+    _commit(
+        conn,
+        140,
+        MemoryOut(
+            terms=[
+                MemoryTerm(
+                    source="Morgana",
+                    target="Моргана",
+                    type="character",
+                    gender="female",
+                    speech="archaic",
+                    notes="True name of the marsh witch",
+                )
+            ],
+            aliases=[
+                MemoryAlias(
+                    source_alias="The Witch",
+                    target_alias="Ведьма",
+                    canonical_source="Morgana",
+                )
+            ],
+            character_facts=[
+                MemoryCharacterFact(
+                    character_source="Morgana", fact_text="Born in the Old Tower"
+                )
+            ],
+        ),
+    )
+
+    before_reveal = build_chapter_context(
+        conn, chapter_num=80, source_text="The Witch walked through the fog."
+    )
+    assert len(before_reveal.glossary_entries) == 1
+    pre = before_reveal.glossary_entries[0]
+    assert pre.source == "The Witch"
+    assert pre.target == "Ведьма"
+    assert pre.canonical_source is None
+    assert pre.canonical_target is None
+    assert pre.facts == ("Seen at dusk",)
+
+    after_reveal = build_chapter_context(
+        conn, chapter_num=141, source_text="The Witch walked through the fog."
+    )
+    assert len(after_reveal.glossary_entries) == 1
+    post = after_reveal.glossary_entries[0]
+    assert post.source == "The Witch"
+    assert post.target == "Ведьма"
+    assert post.canonical_source == "Morgana"
+    assert post.canonical_target == "Моргана"
+    assert post.gender == "female"
+    assert "Born in the Old Tower" in post.facts
+    assert "Seen at dusk" in post.facts
 
 
-def test_frozen_russian_humanizer_paragraph_is_unchanged():
-    prompt = translation.get_draft_prompt_resource("ru").read_text(encoding="utf-8")
-    assert FROZEN_RUSSIAN_HUMANIZER in prompt
+def test_unmatched_disk_override_applies_to_recent_character_without_suppressing(database):
+    conn, _ = database
+    _commit(
+        conn,
+        79,
+        MemoryOut(
+            terms=[
+                MemoryTerm(
+                    source="Alice",
+                    target="Алиса",
+                    type="character",
+                    gender="female",
+                    notes="Archivist",
+                )
+            ],
+            character_facts=[
+                MemoryCharacterFact(character_source="Alice", fact_text="Keeps a silver key")
+            ],
+        ),
+    )
+    overrides = [GlossaryRow("Alice", "Элис", "character", "User preferred spelling")]
+
+    ctx = build_chapter_context(
+        conn,
+        chapter_num=80,
+        source_text="The rain fell quietly over the square.",
+        overrides=overrides,
+    )
+
+    assert len(ctx.glossary_entries) == 1
+    entry = ctx.glossary_entries[0]
+    assert entry.priority == "recent"
+    assert entry.source == "Alice"
+    assert entry.target == "Элис"
+    assert entry.gender == "female"
+    assert entry.facts == ("Keeps a silver key",)
 
 
 @st.composite

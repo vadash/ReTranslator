@@ -158,29 +158,6 @@ def _apply_candidate(
     return current, remaining
 
 
-def _profile_value(
-    entry: GlossaryContextEntry,
-    field: Literal["gender", "speech", "address_rules"],
-) -> str | None:
-    if field == "gender":
-        return entry.gender
-    if field == "speech":
-        return entry.speech
-    return entry.address_rules
-
-
-def _with_profile(
-    entry: GlossaryContextEntry,
-    field: Literal["gender", "speech", "address_rules"],
-    value: str,
-) -> GlossaryContextEntry:
-    if field == "gender":
-        return replace(entry, gender=value)
-    if field == "speech":
-        return replace(entry, speech=value)
-    return replace(entry, address_rules=value)
-
-
 def _enrich_selected(
     originals: Sequence[GlossaryContextEntry],
     selected: list[GlossaryContextEntry],
@@ -188,10 +165,10 @@ def _enrich_selected(
 ) -> tuple[list[GlossaryContextEntry], int]:
     for field in _PROFILE_FIELDS:
         for index, original in enumerate(originals):
-            value = _profile_value(original, field)
+            value: str | None = getattr(original, field)
             if value is None:
                 continue
-            candidate = _with_profile(selected[index], field, value)
+            candidate = replace(selected[index], **{field: value})
             selected[index], remaining = _apply_candidate(
                 selected[index], candidate, remaining
             )
@@ -207,6 +184,23 @@ def _enrich_selected(
                 selected[index], candidate, remaining
             )
     return selected, remaining
+
+
+def _pack_glossary_group(
+    entries: Sequence[GlossaryContextEntry],
+    remaining: int,
+) -> tuple[list[GlossaryContextEntry], int]:
+    originals: list[GlossaryContextEntry] = []
+    packed: list[GlossaryContextEntry] = []
+    for entry in entries:
+        stripped = _strip_verbose(entry)
+        cost = glossary_entry_token_cost(stripped)
+        if cost > remaining:
+            continue
+        originals.append(entry)
+        packed.append(stripped)
+        remaining -= cost
+    return _enrich_selected(originals, packed, remaining)
 
 
 def pack_glossary_lane(
@@ -227,32 +221,8 @@ def pack_glossary_lane(
 
     important = [entry for entry in deduped if entry.priority != "recent"]
     recent = [entry for entry in deduped if entry.priority == "recent"]
-    remaining = max_tokens
-    selected_originals: list[GlossaryContextEntry] = []
-    selected_packed: list[GlossaryContextEntry] = []
-    for entry in important:
-        stripped = _strip_verbose(entry)
-        cost = glossary_entry_token_cost(stripped)
-        if cost > remaining:
-            continue
-        selected_originals.append(entry)
-        selected_packed.append(stripped)
-        remaining -= cost
-    selected_packed, remaining = _enrich_selected(
-        selected_originals, selected_packed, remaining
-    )
-
-    recent_originals: list[GlossaryContextEntry] = []
-    recent_packed: list[GlossaryContextEntry] = []
-    for entry in recent:
-        stripped = _strip_verbose(entry)
-        cost = glossary_entry_token_cost(stripped)
-        if cost > remaining:
-            continue
-        recent_originals.append(entry)
-        recent_packed.append(stripped)
-        remaining -= cost
-    recent_packed, remaining = _enrich_selected(recent_originals, recent_packed, remaining)
+    selected_packed, remaining = _pack_glossary_group(important, max_tokens)
+    recent_packed, _ = _pack_glossary_group(recent, remaining)
     return tuple(selected_packed + recent_packed)
 
 
@@ -448,14 +418,6 @@ def _build_glossary_lane(
     active_before = set(active_entities)
 
     blocked_entity_ids: set[int] = set()
-    for key in override_by_key:
-        row = glossary_by_key.get(key)
-        if row is not None:
-            blocked_entity_ids.add(row.entity_id)
-        alias = alias_by_key.get(key)
-        if alias is not None and alias.entity_id is not None:
-            blocked_entity_ids.add(alias.entity_id)
-
     candidates: list[str] = [row.source for row in override_by_key.values()]
     candidates.extend(row.source for row in glossary_rows)
     candidates.extend(alias.source_alias for alias in alias_rows)
@@ -489,9 +451,79 @@ def _build_glossary_lane(
                     notes=_clean_optional(override.notes),
                 )
             )
+            shadowed_row = glossary_by_key.get(key)
+            if shadowed_row is not None:
+                emitted_entity_ids.add(shadowed_row.entity_id)
+            shadowed_alias = alias_by_key.get(key)
+            if shadowed_alias is not None and shadowed_alias.entity_id is not None:
+                blocked_entity_ids.add(shadowed_alias.entity_id)
             continue
 
         row = glossary_by_key.get(key)
+        alias = alias_by_key.get(key)
+        if alias is not None:
+            canonical = (
+                glossary_by_id.get(alias.entity_id)
+                if alias.entity_id is not None
+                else None
+            )
+            revealed = (
+                alias.entity_id is not None
+                and alias.link_chapter_num is not None
+                and alias.link_chapter_num < chapter_num
+                and canonical is not None
+            )
+            if revealed and canonical is not None:
+                # Revealed Alias mapping links to its canonical entity even when a
+                # pre-reveal standalone glossary row exists for the same form.
+                combined_facts = facts_by_entity.get(canonical.entity_id, ())
+                if row is not None and row.entity_id != canonical.entity_id:
+                    standalone_facts = facts_by_entity.get(row.entity_id, ())
+                    combined_facts = tuple(dict.fromkeys((*combined_facts, *standalone_facts)))
+                alias_entries.append(
+                    GlossaryContextEntry(
+                        source=alias.source_alias,
+                        target=alias.target_alias,
+                        entity_type=canonical.entity_type,
+                        priority="alias",
+                        notes=canonical.notes,
+                        gender=canonical.gender,
+                        speech=canonical.speech,
+                        address_rules=canonical.address_rules,
+                        facts=combined_facts,
+                        canonical_source=canonical.source,
+                        canonical_target=canonical.target,
+                    )
+                )
+                eligible_entity_ids.add(canonical.entity_id)
+                emitted_entity_ids.add(canonical.entity_id)
+                blocked_entity_ids.add(canonical.entity_id)
+                if row is not None:
+                    eligible_entity_ids.add(row.entity_id)
+                    emitted_entity_ids.add(row.entity_id)
+                continue
+            if row is None or not (
+                row.origin == "seed"
+                or row.origin_chapter_num is None
+                or row.origin_chapter_num < chapter_num
+                or row.entity_id in active_before
+            ):
+                alias_entries.append(
+                    GlossaryContextEntry(
+                        source=alias.source_alias,
+                        target=alias.target_alias,
+                        entity_type="other",
+                        priority="alias",
+                    )
+                )
+                if alias.entity_id is not None:
+                    blocked_entity_ids.add(alias.entity_id)
+                continue
+            # Pre-reveal standalone glossary row introduced strictly before N keeps its own
+            # standalone facts/profile while withholding the future canonical entity link.
+            if alias.entity_id is not None:
+                blocked_entity_ids.add(alias.entity_id)
+
         if row is not None:
             known_before = (
                 row.origin == "seed"
@@ -514,51 +546,6 @@ def _build_glossary_lane(
             )
             eligible_entity_ids.add(row.entity_id)
             emitted_entity_ids.add(row.entity_id)
-            continue
-
-        alias = alias_by_key.get(key)
-        if alias is not None:
-            canonical = (
-                glossary_by_id.get(alias.entity_id)
-                if alias.entity_id is not None
-                else None
-            )
-            revealed = (
-                alias.entity_id is not None
-                and alias.link_chapter_num is not None
-                and alias.link_chapter_num < chapter_num
-                and canonical is not None
-            )
-            if revealed and canonical is not None:
-                alias_entries.append(
-                    GlossaryContextEntry(
-                        source=alias.source_alias,
-                        target=alias.target_alias,
-                        entity_type=canonical.entity_type,
-                        priority="alias",
-                        notes=canonical.notes,
-                        gender=canonical.gender,
-                        speech=canonical.speech,
-                        address_rules=canonical.address_rules,
-                        facts=facts_by_entity.get(canonical.entity_id, ()),
-                        canonical_source=canonical.source,
-                        canonical_target=canonical.target,
-                    )
-                )
-                eligible_entity_ids.add(canonical.entity_id)
-                emitted_entity_ids.add(canonical.entity_id)
-                blocked_entity_ids.add(canonical.entity_id)
-            else:
-                alias_entries.append(
-                    GlossaryContextEntry(
-                        source=alias.source_alias,
-                        target=alias.target_alias,
-                        entity_type="other",
-                        priority="alias",
-                    )
-                )
-                if alias.entity_id is not None:
-                    blocked_entity_ids.add(alias.entity_id)
 
     recent_entries: list[GlossaryContextEntry] = []
     for entity_id in active_entities:
@@ -568,15 +555,20 @@ def _build_glossary_lane(
         if record is None or record.entity_type != "character":
             continue
         key = normalize_source_key(record.source)
-        if not key or key in resolved_keys or key in override_by_key:
+        if not key or key in resolved_keys:
             continue
+        override = override_by_key.get(key)
         recent_entries.append(
             GlossaryContextEntry(
-                source=record.source,
-                target=record.target,
-                entity_type=record.entity_type,
+                source=override.source.strip() if override is not None else record.source,
+                target=override.target.strip() if override is not None else record.target,
+                entity_type=override.entity_type if override is not None else record.entity_type,
                 priority="recent",
-                notes=record.notes,
+                notes=(
+                    _clean_optional(override.notes) or record.notes
+                    if override is not None
+                    else record.notes
+                ),
                 gender=record.gender,
                 speech=record.speech,
                 address_rules=record.address_rules,

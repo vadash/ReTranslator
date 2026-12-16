@@ -139,21 +139,20 @@ def build_draft_user_payload(
 ) -> str:
     root = ElementTree.Element("translation_request")
     book = ElementTree.SubElement(root, "book")
-    resolved_target = (
-        chapter_context.book.target_lang.strip()
-        if chapter_context is not None and chapter_context.book.target_lang.strip()
-        else target_lang.strip()
+    context_target = (
+        chapter_context.book.target_lang.strip() if chapter_context is not None else ""
     )
+    resolved_target = context_target or target_lang.strip()
     if chapter_context is not None:
         book_context = chapter_context.book
         _add_text_element(book, "title", book_context.title)
         _add_text_element(book, "author", book_context.author)
         _add_text_element(book, "source_language", book_context.source_lang)
-        ElementTree.SubElement(book, "target_language").text = resolved_target
-        if book_context.chapter_num is not None:
-            ElementTree.SubElement(book, "chapter_number").text = str(book_context.chapter_num)
-    else:
-        ElementTree.SubElement(book, "target_language").text = resolved_target
+    ElementTree.SubElement(book, "target_language").text = resolved_target
+    if chapter_context is not None and chapter_context.book.chapter_num is not None:
+        ElementTree.SubElement(book, "chapter_number").text = str(
+            chapter_context.book.chapter_num
+        )
 
     if chapter_context is not None:
         _add_text_element(root, "style", chapter_context.style_text)
