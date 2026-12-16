@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from retranslator.export import export_book, get_status
 from retranslator.prepare import prepare_book
 from retranslator.runner import run_translation
+from retranslator.sectioning import parse_token_budget
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -57,6 +58,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Source language code.",
     )
+    prepare.add_argument(
+        "--input",
+        default="16k",
+        metavar="TOKENS",
+        help="Input token budget (default: 16k).",
+    )
+    prepare.add_argument(
+        "--output",
+        default="16k",
+        metavar="TOKENS",
+        help="Output token budget (default: 16k).",
+    )
 
     prepare.add_argument("--no-review", action="store_true")
 
@@ -66,6 +79,18 @@ def build_parser() -> argparse.ArgumentParser:
     translate.add_argument("--cheap-model", default=None)
     translate.add_argument("--to", default=None, metavar="LANG")
     translate.add_argument("--no-review", action="store_true", default=None)
+    translate.add_argument(
+        "--input",
+        default=None,
+        metavar="TOKENS",
+        help="Input token budget override for this book.",
+    )
+    translate.add_argument(
+        "--output",
+        default=None,
+        metavar="TOKENS",
+        help="Output token budget override for this book.",
+    )
 
     status = subparsers.add_parser(
         "status", help="Read workspace status directly without modifying book.db."
@@ -103,6 +128,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 editor_model=args.editor_model,
                 cheap_model=args.cheap_model,
                 no_review=args.no_review,
+                input_budget=parse_token_budget(args.input),
+                output_budget=parse_token_budget(args.output),
             )
             print(summary.format_summary())
             return 0
@@ -111,6 +138,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.book, translation_model=args.translation_model,
                 cheap_model=args.cheap_model, target_lang=args.to,
                 no_review=args.no_review,
+                input_budget=(
+                    parse_token_budget(args.input) if args.input is not None else None
+                ),
+                output_budget=(
+                    parse_token_budget(args.output) if args.output is not None else None
+                ),
             )
             print(summary.format_summary())
             return 0

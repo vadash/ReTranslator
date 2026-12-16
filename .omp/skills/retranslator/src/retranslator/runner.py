@@ -14,6 +14,8 @@ from retranslator.constants import (
     CHAR_RATIO_WARN_HIGH,
     CHAR_RATIO_WARN_LOW,
     CHAR_RATIO_WINDOW_CHAPTERS,
+    DEFAULT_INPUT_BUDGET_TOKENS,
+    DEFAULT_OUTPUT_BUDGET_TOKENS,
     DRAFT_PRECEDING_PARAGRAPHS,
     MAX_STRUCTURAL_ATTEMPTS,
 )
@@ -255,23 +257,40 @@ def run_translation(
     cheap_model: str | None = None, target_lang: str | None = None,
     no_review: bool | None = None, client: OmpClient | None = None,
     sectioner: Callable[[Sequence[SourceParagraph]], Sequence[Sequence[SourceParagraph]]] | None = None,
+    input_budget: int | None = None, output_budget: int | None = None,
 ) -> RunSummary:
+    if input_budget is not None and input_budget <= 0:
+        raise ValueError("input_budget must be greater than zero")
+    if output_budget is not None and output_budget <= 0:
+        raise ValueError("output_budget must be greater than zero")
     paths = store.WorkspacePaths.for_book(book_path)
     if not paths.db_path.is_file():
         if not translation_model:
             raise ValueError("New books require --translation-model")
         prepare_book(paths.book_path, translation_model=translation_model,
                      cheap_model=cheap_model or translation_model, target_lang=target_lang or "ru",
-                     no_review=bool(no_review))
+                     no_review=bool(no_review),
+                     input_budget=(
+                         input_budget if input_budget is not None else DEFAULT_INPUT_BUDGET_TOKENS
+                     ),
+                     output_budget=(
+                         output_budget if output_budget is not None else DEFAULT_OUTPUT_BUDGET_TOKENS
+                     ))
     with closing(store.open_readonly(paths.db_path)) as conn, store.read_transaction(conn):
-        meta = conn.execute("SELECT translation_model, cheap_model, target_lang, no_review "
-                            "FROM book_meta WHERE id = 1").fetchone()
+        meta = conn.execute("SELECT translation_model, cheap_model, target_lang, no_review, "
+                            "input_budget, output_budget FROM book_meta WHERE id = 1").fetchone()
         if meta is None:
             raise ValueError("Book metadata row is missing; book is not prepared")
         translation_model = translation_model or meta[0]
         cheap_model = cheap_model or meta[1] or translation_model
         target_lang = target_lang if target_lang is not None else (meta[2] or "ru")
         no_review = bool(meta[3]) if no_review is None else no_review
+        input_budget = input_budget if input_budget is not None else (
+            meta[4] if meta[4] is not None else DEFAULT_INPUT_BUDGET_TOKENS
+        )
+        output_budget = output_budget if output_budget is not None else (
+            meta[5] if meta[5] is not None else DEFAULT_OUTPUT_BUDGET_TOKENS
+        )
         pending = [row[0] for row in conn.execute(
             "SELECT chapter_num FROM chapters WHERE origin != 'seed' "
             "AND (translation_status = 'pending' OR needs_regen = 1) ORDER BY chapter_num")]
@@ -279,8 +298,10 @@ def run_translation(
         raise ValueError("Translation requires --translation-model")
     with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
         conn.execute("UPDATE book_meta SET translation_model = ?, cheap_model = ?, target_lang = ?, "
-                     "no_review = ?, run_state = 'running' WHERE id = 1",
-                     (translation_model, cheap_model, target_lang, int(no_review)))
+                     "no_review = ?, input_budget = ?, output_budget = ?, "
+                     "run_state = 'running' WHERE id = 1",
+                     (translation_model, cheap_model, target_lang, int(no_review),
+                      input_budget, output_budget))
     results: list[ChapterRunResult] = []
     owned_client = (OmpClient(logs_dir=paths.logs_dir, omp_exe=shutil.which("omp") or "omp")
                     if client is None else nullcontext(client))

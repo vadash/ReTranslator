@@ -599,7 +599,11 @@ def prepare_book(
     auto: bool = False, title: str | None = None, author: str | None = None,
     source_lang: str | None = None, translation_model: str | None = None,
     editor_model: str | None = None, cheap_model: str | None = None, no_review: bool = False,
+    input_budget: int = DEFAULT_INPUT_BUDGET_TOKENS,
+    output_budget: int = DEFAULT_OUTPUT_BUDGET_TOKENS,
 ) -> PrepareSummary:
+    if input_budget <= 0 or output_budget <= 0:
+        raise ValueError("Token budgets must be greater than zero")
     paths = WorkspacePaths.for_book(book_path)
     probe = probe_encoding(paths.book_path.read_bytes(), manual_encoding=manual_encoding)
     text = probe.text
@@ -633,8 +637,8 @@ def prepare_book(
                 "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (title or paths.book_path.stem, author, str(paths.book_path), source_lang,
                  target_lang, report_json, translation_model, editor_model, cheap_model,
-                 DEFAULT_INPUT_BUDGET_TOKENS, EDITOR_INPUT_BUDGET_TOKENS,
-                 DEFAULT_OUTPUT_BUDGET_TOKENS, int(no_review)),
+                 input_budget, EDITOR_INPUT_BUDGET_TOKENS,
+                 output_budget, int(no_review)),
             )
             conn.executemany(
                 "INSERT INTO chapters (chapter_num, original_heading, volume_heading, section_kind) "

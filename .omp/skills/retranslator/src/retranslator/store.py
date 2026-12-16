@@ -3,10 +3,12 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from retranslator.constants import (
     CALIBRATION_ROLES,
+    CALIBRATION_WINDOW_SAMPLES,
     CHAPTER_ORIGINS,
     CONFLICT_STATUSES,
     DIALOGUE_REGISTERS,
@@ -22,6 +24,7 @@ from retranslator.constants import (
     SQLITE_BUSY_TIMEOUT_MS,
     TRANSLATION_STATUSES,
 )
+from retranslator.sectioning import CalibrationSample
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,3 +317,76 @@ def init_schema(conn: sqlite3.Connection) -> None:
     with write_transaction(conn):
         for statement in _SCHEMA_STATEMENTS:
             conn.execute(statement)
+
+
+def record_calibration_sample(
+    conn: sqlite3.Connection,
+    *,
+    model_id: str,
+    role: str,
+    source_units: float,
+    reported_output_tokens: int,
+) -> bool:
+    if role not in CALIBRATION_ROLES:
+        raise ValueError(f"Unknown calibration role: {role!r}")
+    if source_units <= 0 or reported_output_tokens <= 0:
+        return False
+    conn.execute(
+        "INSERT INTO section_calibration "
+        "(model_id, role, source_units, reported_output_tokens, created_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (
+            model_id,
+            role,
+            float(source_units),
+            int(reported_output_tokens),
+            datetime.now(UTC).isoformat(),
+        ),
+    )
+    return True
+
+
+def load_calibration_samples(
+    conn: sqlite3.Connection,
+    *,
+    model_id: str,
+    role: str,
+    limit: int = CALIBRATION_WINDOW_SAMPLES,
+) -> list[CalibrationSample]:
+    if role not in CALIBRATION_ROLES:
+        raise ValueError(f"Unknown calibration role: {role!r}")
+    if limit <= 0:
+        return []
+    rows = conn.execute(
+        "SELECT source_units, reported_output_tokens FROM section_calibration "
+        "WHERE model_id = ? AND role = ? AND source_units > 0 "
+        "AND reported_output_tokens > 0 ORDER BY sample_id DESC LIMIT ?",
+        (model_id, role, limit),
+    ).fetchall()
+    return [
+        CalibrationSample(float(source_units), int(reported))
+        for source_units, reported in rows
+    ]
+
+
+def update_book_budgets(
+    conn: sqlite3.Connection,
+    *,
+    input_budget: int | None = None,
+    output_budget: int | None = None,
+) -> None:
+    assignments: list[str] = []
+    values: list[int] = []
+    for column, value in (("input_budget", input_budget), ("output_budget", output_budget)):
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"{column} must be a positive integer")
+        assignments.append(f"{column} = ?")
+        values.append(value)
+    if not assignments:
+        return
+    conn.execute(
+        f"UPDATE book_meta SET {', '.join(assignments)} WHERE id = 1",
+        tuple(values),
+    )
