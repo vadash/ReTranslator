@@ -16,11 +16,13 @@ from retranslator.omp_client import OmpClient, ProseResult, WorkerTruncationErro
 from retranslator.proofreading import (
     ProofreadFormatError,
     ProofreadPrompt,
+    ProofreadRequest,
     ProofreadResult,
     build_proofread_prompt,
     plan_edit_sections,
     proofread_section,
     resolve_draft_slice,
+    split_edit_section_in_half,
 )
 from retranslator.translation import SourceParagraph
 
@@ -112,21 +114,29 @@ class ProseWorker:
         return subprocess.CompletedProcess(argv, 0, output, b"")
 
 
-def _run_proofread(worker, **overrides):
+def _request(**overrides):
     arguments = {
-        "editor_model": EDITOR_MODEL,
-        "target_lang": "ru",
         "source_paragraphs": _sources(["Source one."]),
         "draft_paragraphs": ["Draft one."],
         "target_source_seqs": [1],
-        "section_index": 1,
+    }
+    arguments.update(overrides)
+    return ProofreadRequest(**arguments)
+
+
+def _run_proofread(worker, **overrides):
+    arguments = {
         "original_heading": "Original Heading",
         "draft_heading": "Draft Heading",
         "draft_alignment": _identity_alignment(1),
     }
     arguments.update(overrides)
     with OmpClient(subprocess_runner=worker) as client:
-        return proofread_section(client=client, **arguments)
+        return proofread_section(
+            client=client,
+            editor_model=EDITOR_MODEL,
+            request=_request(**arguments),
+        )
 
 
 def test_resolve_draft_slice_handles_split_and_merged_paragraphs_without_duplication():
@@ -181,6 +191,24 @@ def test_plan_edit_sections_keeps_merged_source_paragraphs_together():
     assert covered_indices == list(range(len(drafts)))
 
 
+def test_split_edit_section_in_half_keeps_merged_draft_span_together():
+    sources = _sources(["一", "二二", "三三三三三", "四四"])
+    alignment = _alignment([(1, [1]), (2, [2]), (3, [2]), (4, [3])])
+
+    left, right = split_edit_section_in_half(sources, draft_alignment=alignment)
+
+    assert [paragraph.seq for paragraph in left] == [1, 2, 3]
+    assert [paragraph.seq for paragraph in right] == [4]
+
+
+def test_split_edit_section_in_half_raises_when_merged_draft_span_is_indivisible():
+    sources = _sources(["一", "二二"])
+    alignment = _alignment([(1, [1]), (2, [1])])
+
+    with pytest.raises(ValueError):
+        split_edit_section_in_half(sources, draft_alignment=alignment)
+
+
 def test_resolve_draft_slice_has_safe_fallback_when_alignment_unavailable_or_degenerate():
     drafts = ["one", "two", "three"]
     degenerate = AlignmentOut(alignments=[], missing_source_quotes=[])
@@ -217,21 +245,23 @@ def test_full_chapter_prompt_includes_complete_source_draft_glossary_and_style()
         ),
     )
     prompt = build_proofread_prompt(
-        target_lang="ru",
-        source_paragraphs=_sources(source_texts),
-        draft_paragraphs=drafts,
-        target_source_seqs=[2, 3],
-        section_index=2,
-        original_heading="Chapter Four",
-        draft_heading="Глава четвёртая",
-        draft_alignment=_alignment(
-            [(1, [1]), (2, [2]), (3, [3]), (4, [4])],
-            missing_quotes=["OMITTED-QUOTE-SENTINEL"],
-        ),
-        chapter_context=_context(
-            style_text="Keep the tone spare.",
-            glossary_entries=entries,
-        ),
+        _request(
+            target_lang="ru",
+            source_paragraphs=_sources(source_texts),
+            draft_paragraphs=drafts,
+            target_source_seqs=[2, 3],
+            section_index=2,
+            original_heading="Chapter Four",
+            draft_heading="Глава четвёртая",
+            draft_alignment=_alignment(
+                [(1, [1]), (2, [2]), (3, [3]), (4, [4])],
+                missing_quotes=["OMITTED-QUOTE-SENTINEL"],
+            ),
+            chapter_context=_context(
+                style_text="Keep the tone spare.",
+                glossary_entries=entries,
+            ),
+        )
     )
 
     assert isinstance(prompt, ProofreadPrompt)
@@ -312,12 +342,7 @@ def test_full_chapter_prompt_includes_complete_source_draft_glossary_and_style()
 
 
 def test_prompt_without_context_emits_book_target_language_and_omits_optional_sections():
-    prompt = build_proofread_prompt(
-        target_lang="ru",
-        source_paragraphs=_sources(["Source one."]),
-        draft_paragraphs=["Draft one."],
-        target_source_seqs=[1],
-    )
+    prompt = build_proofread_prompt(_request())
     root = ElementTree.fromstring(prompt.user_prompt)
 
     assert root.findtext("book/target_language") == "ru"
@@ -371,14 +396,12 @@ def test_empty_output_missing_heading_or_body_raises_format_error(text, section_
         proofread_section(
             client=client,
             editor_model=EDITOR_MODEL,
-            target_lang="ru",
-            source_paragraphs=_sources(["Source one."]),
-            draft_paragraphs=["Draft one."],
-            target_source_seqs=[1],
-            section_index=section_index,
-            original_heading="Original Heading",
-            draft_heading="Draft Heading",
-            draft_alignment=_identity_alignment(1),
+            request=_request(
+                section_index=section_index,
+                original_heading="Original Heading",
+                draft_heading="Draft Heading",
+                draft_alignment=_identity_alignment(1),
+            ),
         )
 
 
@@ -443,14 +466,16 @@ def test_overflow_falls_back_to_windowed_context_with_five_surrounding_paragraph
     )
 
     prompt = build_proofread_prompt(
-        target_lang="ru",
-        source_paragraphs=_sources(source_texts),
-        draft_paragraphs=drafts,
-        target_source_seqs=[9, 10],
-        section_index=2,
-        draft_alignment=_identity_alignment(20),
-        chapter_context=_context(style_text="Keep style.", glossary_entries=entries),
-        editor_input_budget=2_500,
+        _request(
+            target_lang="ru",
+            source_paragraphs=_sources(source_texts),
+            draft_paragraphs=drafts,
+            target_source_seqs=[9, 10],
+            section_index=2,
+            draft_alignment=_identity_alignment(20),
+            chapter_context=_context(style_text="Keep style.", glossary_entries=entries),
+            editor_input_budget=2_500,
+        )
     )
 
     assert prompt.used_windowed_fallback is True
@@ -490,12 +515,14 @@ def test_windowed_fallback_clamps_context_at_chapter_boundaries():
     drafts = ["Draft one.", "Draft two.", "Draft three."]
 
     start_prompt = build_proofread_prompt(
-        target_lang="ru",
-        source_paragraphs=_sources(source_texts),
-        draft_paragraphs=drafts,
-        target_source_seqs=[1],
-        draft_alignment=_identity_alignment(3),
-        editor_input_budget=1,
+        _request(
+            target_lang="ru",
+            source_paragraphs=_sources(source_texts),
+            draft_paragraphs=drafts,
+            target_source_seqs=[1],
+            draft_alignment=_identity_alignment(3),
+            editor_input_budget=1,
+        )
     )
     start_root = ElementTree.fromstring(start_prompt.user_prompt)
     assert start_prompt.used_windowed_fallback is True
@@ -511,12 +538,14 @@ def test_windowed_fallback_clamps_context_at_chapter_boundaries():
     ]
 
     end_prompt = build_proofread_prompt(
-        target_lang="ru",
-        source_paragraphs=_sources(source_texts),
-        draft_paragraphs=drafts,
-        target_source_seqs=[3],
-        draft_alignment=_identity_alignment(3),
-        editor_input_budget=1,
+        _request(
+            target_lang="ru",
+            source_paragraphs=_sources(source_texts),
+            draft_paragraphs=drafts,
+            target_source_seqs=[3],
+            draft_alignment=_identity_alignment(3),
+            editor_input_budget=1,
+        )
     )
     end_root = ElementTree.fromstring(end_prompt.user_prompt)
     assert end_root.find(".//source_after") is None

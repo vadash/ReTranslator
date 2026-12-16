@@ -474,6 +474,51 @@ def test_edit_calibration_tightens_edit_sections_independently_of_draft(tmp_path
     assert [row["source_units"] for row in new_edit] == pytest.approx([300.0, 300.0])
 
 
+def test_length_truncation_halves_merged_draft_span_at_unblocked_boundary(tmp_path):
+    from retranslator.runner import run_translation
+
+    paths = make_paths(tmp_path, (("p1", "p2", "p3", "p4"),))
+    worker = PipelineWorker(
+        paths,
+        draft_texts=["Черновик p1\n\nЧерновик p2 p3 p4"],
+        proofread_actions=[LENGTH, None, None],
+    )
+    with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
+        result = run_translation(paths.book_path, client=client)
+
+    assert len(worker.proofread_roots) == 3
+    assert [
+        len(root.findall("./source_chapter/target_source/paragraph"))
+        for root in worker.proofread_roots
+    ] == [4, 1, 3]
+    assert [
+        len(root.findall("./draft_chapter/target_draft/paragraph"))
+        for root in worker.proofread_roots
+    ] == [2, 1, 1]
+    assert [
+        node.text
+        for node in worker.proofread_roots[1].findall("./draft_chapter/target_draft/paragraph")
+    ] == ["Черновик p1"]
+    assert [
+        node.text
+        for node in worker.proofread_roots[2].findall("./draft_chapter/target_draft/paragraph")
+    ] == ["Черновик p2 p3 p4"]
+    chapter = read_row(paths, "chapters")
+    assert json.loads(chapter["final_prose"]) == ["Черновик p1", "Черновик p2 p3 p4"]
+    assert chapter["proofread_status"] == "completed"
+    assert result.published is True
+    records = log_records(paths)
+    assert any(
+        record["stage"] == "proofread"
+        and record["outcome"] == "halved"
+        and record["reason"] == "length"
+        and record.get("paragraph_count") == 4
+        and record.get("left_paragraphs") == 1
+        and record.get("right_paragraphs") == 3
+        for record in records
+    )
+
+
 def test_length_truncation_halves_edit_section_at_paragraph_boundary(tmp_path):
     from retranslator.runner import run_translation
 

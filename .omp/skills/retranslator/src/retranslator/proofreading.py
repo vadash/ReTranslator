@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib.resources import as_file
@@ -14,7 +15,7 @@ from retranslator.constants import (
 from retranslator.context import ChapterContext
 from retranslator.contracts import AlignmentOut
 from retranslator.omp_client import OmpClient
-from retranslator.sectioning import estimate_tokens, plan_sections
+from retranslator.sectioning import estimate_source_units, estimate_tokens, plan_sections
 from retranslator.translation import (
     SourceParagraph,
     add_text_element,
@@ -23,6 +24,20 @@ from retranslator.translation import (
     is_russian_target,
     parse_unmarked_prose,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class ProofreadRequest:
+    source_paragraphs: Sequence[SourceParagraph]
+    draft_paragraphs: Sequence[str]
+    target_source_seqs: Sequence[int]
+    target_lang: str = "ru"
+    section_index: int = 1
+    original_heading: str | None = None
+    draft_heading: str | None = None
+    draft_alignment: AlignmentOut | None = None
+    chapter_context: ChapterContext | None = None
+    editor_input_budget: int = EDITOR_INPUT_BUDGET_TOKENS
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +97,29 @@ def resolve_draft_slice(
     return (start, end)
 
 
+def _blocked_boundaries(
+    paragraphs: Sequence[SourceParagraph],
+    draft_alignment: AlignmentOut | None,
+) -> list[bool]:
+    count = len(paragraphs)
+    blocked = [False] * (count + 1)
+    if draft_alignment is None:
+        return blocked
+    positions_by_seq = {paragraph.seq: index for index, paragraph in enumerate(paragraphs)}
+    target_positions: dict[int, list[int]] = {}
+    for row in draft_alignment.alignments:
+        position = positions_by_seq.get(row.source_seq)
+        if position is None:
+            continue
+        for target_seq in row.target_seqs:
+            target_positions.setdefault(target_seq, []).append(position)
+    for positions in target_positions.values():
+        first, last = min(positions), max(positions)
+        for boundary in range(first + 1, last + 1):
+            blocked[boundary] = True
+    return blocked
+
+
 def plan_edit_sections(
     source_paragraphs: Sequence[SourceParagraph],
     *,
@@ -91,23 +129,9 @@ def plan_edit_sections(
     planned = plan_sections(source_paragraphs, target_units)
     if not planned:
         return []
-    if draft_alignment is None:
-        return [tuple(section) for section in planned]
     paragraphs = list(source_paragraphs)
     count = len(paragraphs)
-    positions_by_seq = {paragraph.seq: index for index, paragraph in enumerate(paragraphs)}
-    target_positions: dict[int, list[int]] = {}
-    for row in draft_alignment.alignments:
-        position = positions_by_seq.get(row.source_seq)
-        if position is None:
-            continue
-        for target_seq in row.target_seqs:
-            target_positions.setdefault(target_seq, []).append(position)
-    blocked = [False] * (count + 1)
-    for positions in target_positions.values():
-        first, last = min(positions), max(positions)
-        for boundary in range(first + 1, last + 1):
-            blocked[boundary] = True
+    blocked = _blocked_boundaries(paragraphs, draft_alignment)
     allowed = [boundary for boundary in range(1, count) if not blocked[boundary]]
     planned_cuts: list[int] = []
     offset = 0
@@ -125,6 +149,30 @@ def plan_edit_sections(
         previous = snapped
     cuts.append(count)
     return [tuple(paragraphs[cuts[index] : cuts[index + 1]]) for index in range(len(cuts) - 1)]
+
+
+def split_edit_section_in_half(
+    paragraphs: Sequence[SourceParagraph],
+    *,
+    draft_alignment: AlignmentOut | None = None,
+) -> tuple[list[SourceParagraph], list[SourceParagraph]]:
+    items = list(paragraphs)
+    count = len(items)
+    if count < 2:
+        raise ValueError("Cannot split a section with fewer than two paragraphs")
+    blocked = _blocked_boundaries(items, draft_alignment)
+    allowed = [boundary for boundary in range(1, count) if not blocked[boundary]]
+    if not allowed:
+        raise ValueError(
+            "Cannot split a section whose draft alignment blocks every paragraph boundary"
+        )
+    weights = [estimate_source_units(paragraph.text) for paragraph in items]
+    prefix = [0.0]
+    for weight in weights:
+        prefix.append(prefix[-1] + weight)
+    target = math.fsum(weights) / 2
+    best = min(allowed, key=lambda boundary: (abs(prefix[boundary] - target), boundary))
+    return items[:best], items[best:]
 
 
 def _append_paragraph_group(
@@ -163,40 +211,28 @@ def _locate_target_source_section(
 def _language_guidance(resolved_target: str) -> str:
     if is_russian_target(resolved_target):
         return (
-            "Target language is Russian (ru). Apply the full Russian editorial checklist: "
-            "natural Russian rhythm, dialogue naturalness, distinct speaker voice, register "
-            "consistency, removal of calques and bureaucratic phrasing, correction of "
-            "unmotivated synonym drift, Russian dialogue typography with long em dashes, "
-            "«…» quotes, nested „…“, Rosenthal §49 punctuation, consistent ё, Palladius "
-            "transcription for Chinese names, plausible Western spellings for Western "
-            "fantasy names, and grammatical declension of canonical glossary lemmas."
+            f"Target language is {resolved_target}. Apply the Russian (`ru`) editorial "
+            "checklist from the system prompt."
         )
     language_name = resolved_target or "the requested target language"
     return (
-        f"Target language is {language_name}. Apply general literary defaults: fidelity "
-        "to source facts and imagery, natural idiomatic prose, distinct speaker voice, "
-        "register consistency, target-language dialogue and punctuation conventions, "
-        "preservation of cultural setting, and natural grammatical inflection of "
-        "canonical glossary lemmas."
+        f"Target language is {language_name}. Apply the general literary defaults from "
+        "the system prompt."
     )
 
 
 def _build_proofread_user_payload(
+    request: ProofreadRequest,
     *,
-    target_lang: str,
-    source_paragraphs: Sequence[SourceParagraph],
-    draft_paragraphs: Sequence[str],
-    target_source_seqs: Sequence[int],
-    section_index: int,
-    original_heading: str | None,
-    draft_heading: str | None,
-    draft_alignment: AlignmentOut | None,
-    chapter_context: ChapterContext | None,
     windowed: bool,
 ) -> str:
+    source_paragraphs = request.source_paragraphs
+    draft_paragraphs = request.draft_paragraphs
+    target_source_seqs = request.target_source_seqs
+    chapter_context = request.chapter_context
     source_start, source_end = _locate_target_source_section(source_paragraphs, target_source_seqs)
     draft_start, draft_end = resolve_draft_slice(
-        target_source_seqs, draft_paragraphs, draft_alignment
+        target_source_seqs, draft_paragraphs, request.draft_alignment
     )
     context_count = EDITOR_OVERFLOW_CONTEXT_PARAGRAPHS
     if windowed:
@@ -217,7 +253,7 @@ def _build_proofread_user_payload(
     root = ElementTree.Element("proofreading_request")
     resolved_target = append_book_element(
         root,
-        target_lang=target_lang,
+        target_lang=request.target_lang,
         chapter_context=chapter_context,
     )
     ElementTree.SubElement(root, "language_guidance").text = _language_guidance(resolved_target)
@@ -226,10 +262,10 @@ def _build_proofread_user_payload(
         add_text_element(root, "style", chapter_context.style_text)
         append_glossary(root, chapter_context)
 
-    include_headings = section_index == 1 and bool((original_heading or "").strip())
+    include_headings = request.section_index == 1 and bool((request.original_heading or "").strip())
     source_chapter = ElementTree.SubElement(root, "source_chapter")
     if include_headings:
-        add_text_element(source_chapter, "chapter_heading", original_heading)
+        add_text_element(source_chapter, "chapter_heading", request.original_heading)
     _append_paragraph_group(
         source_chapter,
         "source_before",
@@ -250,7 +286,7 @@ def _build_proofread_user_payload(
 
     draft_chapter = ElementTree.SubElement(root, "draft_chapter")
     if include_headings:
-        add_text_element(draft_chapter, "draft_heading", draft_heading)
+        add_text_element(draft_chapter, "draft_heading", request.draft_heading)
     _append_paragraph_group(draft_chapter, "draft_before", draft_before, reference_only=True)
     _append_paragraph_group(draft_chapter, "target_draft", draft_target)
     _append_paragraph_group(draft_chapter, "draft_after", draft_after, reference_only=True)
@@ -259,38 +295,15 @@ def _build_proofread_user_payload(
     return ElementTree.tostring(root, encoding="unicode")
 
 
-def build_proofread_prompt(
-    *,
-    source_paragraphs: Sequence[SourceParagraph],
-    draft_paragraphs: Sequence[str],
-    target_source_seqs: Sequence[int],
-    target_lang: str = "ru",
-    section_index: int = 1,
-    original_heading: str | None = None,
-    draft_heading: str | None = None,
-    draft_alignment: AlignmentOut | None = None,
-    chapter_context: ChapterContext | None = None,
-    editor_input_budget: int = EDITOR_INPUT_BUDGET_TOKENS,
-) -> ProofreadPrompt:
-    if section_index < 1:
+def build_proofread_prompt(request: ProofreadRequest) -> ProofreadPrompt:
+    if request.section_index < 1:
         raise ValueError("section_index must be at least 1")
-    if editor_input_budget <= 0:
+    if request.editor_input_budget <= 0:
         raise ValueError("editor_input_budget must be greater than zero")
     system_prompt = get_proofread_prompt_resource().read_text(encoding="utf-8")
-    full_prompt = _build_proofread_user_payload(
-        target_lang=target_lang,
-        source_paragraphs=source_paragraphs,
-        draft_paragraphs=draft_paragraphs,
-        target_source_seqs=target_source_seqs,
-        section_index=section_index,
-        original_heading=original_heading,
-        draft_heading=draft_heading,
-        draft_alignment=draft_alignment,
-        chapter_context=chapter_context,
-        windowed=False,
-    )
+    full_prompt = _build_proofread_user_payload(request, windowed=False)
     full_estimate = estimate_tokens(f"{system_prompt}\n\n{full_prompt}")
-    if full_estimate <= editor_input_budget:
+    if full_estimate <= request.editor_input_budget:
         return ProofreadPrompt(
             system_prompt=system_prompt,
             user_prompt=full_prompt,
@@ -298,22 +311,11 @@ def build_proofread_prompt(
             used_windowed_fallback=False,
             advisory_notice=None,
         )
-    windowed_prompt = _build_proofread_user_payload(
-        target_lang=target_lang,
-        source_paragraphs=source_paragraphs,
-        draft_paragraphs=draft_paragraphs,
-        target_source_seqs=target_source_seqs,
-        section_index=section_index,
-        original_heading=original_heading,
-        draft_heading=draft_heading,
-        draft_alignment=draft_alignment,
-        chapter_context=chapter_context,
-        windowed=True,
-    )
+    windowed_prompt = _build_proofread_user_payload(request, windowed=True)
     windowed_estimate = estimate_tokens(f"{system_prompt}\n\n{windowed_prompt}")
     advisory_notice = (
         f"Full-chapter editor prompt estimated at {full_estimate} tokens exceeds "
-        f"editor_input_budget {editor_input_budget}; using windowed context with "
+        f"editor_input_budget {request.editor_input_budget}; using windowed context with "
         f"{EDITOR_OVERFLOW_CONTEXT_PARAGRAPHS} surrounding paragraphs per side."
     )
     return ProofreadPrompt(
@@ -346,29 +348,9 @@ def proofread_section(
     *,
     client: OmpClient,
     editor_model: str,
-    source_paragraphs: Sequence[SourceParagraph],
-    draft_paragraphs: Sequence[str],
-    target_source_seqs: Sequence[int],
-    target_lang: str = "ru",
-    section_index: int = 1,
-    original_heading: str | None = None,
-    draft_heading: str | None = None,
-    draft_alignment: AlignmentOut | None = None,
-    chapter_context: ChapterContext | None = None,
-    editor_input_budget: int = EDITOR_INPUT_BUDGET_TOKENS,
+    request: ProofreadRequest,
 ) -> ProofreadResult:
-    prompt = build_proofread_prompt(
-        source_paragraphs=source_paragraphs,
-        draft_paragraphs=draft_paragraphs,
-        target_source_seqs=target_source_seqs,
-        target_lang=target_lang,
-        section_index=section_index,
-        original_heading=original_heading,
-        draft_heading=draft_heading,
-        draft_alignment=draft_alignment,
-        chapter_context=chapter_context,
-        editor_input_budget=editor_input_budget,
-    )
+    prompt = build_proofread_prompt(request)
     with as_file(get_proofread_prompt_resource()) as prompt_path:
         result = client.call_prose(
             model_selector=editor_model,
@@ -376,7 +358,7 @@ def proofread_section(
             user_prompt=prompt.user_prompt,
             stage="proofread",
         )
-    expect_heading = section_index == 1 and bool((original_heading or "").strip())
+    expect_heading = request.section_index == 1 and bool((request.original_heading or "").strip())
     heading, paragraphs = _parse_proofread_output(result.text, expect_heading=expect_heading)
     return ProofreadResult(
         heading=heading,

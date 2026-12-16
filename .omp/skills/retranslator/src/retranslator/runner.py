@@ -38,8 +38,10 @@ from retranslator.omp_client import OmpClient, WorkerError, WorkerTruncationErro
 from retranslator.prepare import prepare_book
 from retranslator.proofreading import (
     ProofreadFormatError,
+    ProofreadRequest,
     plan_edit_sections,
     proofread_section,
+    split_edit_section_in_half,
 )
 from retranslator.sectioning import (
     OverflowFallbackResult,
@@ -384,6 +386,45 @@ def _offending_section_indices(
     return indices
 
 
+def _retry_alignment_failure(
+    sections: Sequence[_LiveSection | _EditSection],
+    exc: AlignmentInvariantError,
+    *,
+    log_context: _ChapterLogContext,
+    proofread: bool,
+) -> bool:
+    retry_indices = _offending_section_indices(
+        sections,
+        set(exc.offending_source_seqs),
+        fallback_all=proofread,
+    )
+    if not retry_indices or any(
+        sections[index].attempts >= MAX_STRUCTURAL_ATTEMPTS for index in retry_indices
+    ):
+        return False
+    for index in retry_indices:
+        section = sections[index]
+        if isinstance(section, _LiveSection):
+            section.draft = None
+        else:
+            section.prose = None
+        section.output_tokens = None
+    log_context.log(
+        stage="proofread" if proofread else "alignment",
+        outcome="retry",
+        reason=str(exc),
+        attempt=sections[min(retry_indices)].attempts,
+        message=(
+            f"chapter {log_context.chapter_num}: "
+            f"{'proofread alignment' if proofread else 'alignment'} invariant failure; "
+            f"retrying {len(retry_indices)} offending "
+            f"{'edit section' if proofread else 'section'}(s)"
+        ),
+        retry_section_count=len(retry_indices),
+    )
+    return True
+
+
 def _write_draft_checkpoint(
     conn: sqlite3.Connection,
     *,
@@ -411,6 +452,65 @@ def _write_draft_checkpoint(
             source_units=source_units,
             reported_output_tokens=section.output_tokens,
         )
+
+
+def _finalize_chapter_commit(
+    conn: sqlite3.Connection,
+    *,
+    chapter_num: int,
+    source_texts: Sequence[str],
+    target_texts: Sequence[str],
+    prose_json: str,
+    alignment_json: str,
+    memory: MemoryOut,
+    translated_heading: str | None = None,
+    proofread_completed: bool = False,
+) -> tuple[CharRatioDiagnostic | None, int]:
+    first_publication = conn.execute(
+        "SELECT final_prose IS NULL FROM chapters WHERE chapter_num = ?",
+        (chapter_num,),
+    ).fetchone()[0]
+    # Char-ratio diagnostics apply to final_prose commits only (never Tx 1 drafts).
+    diagnostic = evaluate_char_ratio_diagnostic(
+        conn,
+        chapter_num=chapter_num,
+        source_texts=source_texts,
+        target_texts=target_texts,
+    )
+    if proofread_completed:
+        conn.execute(
+            "UPDATE chapters SET final_prose = ?, final_alignment = ?, translated_heading = ?, "
+            "proofread_status = 'completed' WHERE chapter_num = ?",
+            (prose_json, alignment_json, translated_heading, chapter_num),
+        )
+    else:
+        conn.execute(
+            "UPDATE chapters SET final_prose = ?, final_alignment = ? WHERE chapter_num = ?",
+            (prose_json, alignment_json, chapter_num),
+        )
+    glossary.apply_chapter_memory_replacement(
+        conn,
+        chapter_num=chapter_num,
+        memory=memory,
+    )
+    if diagnostic is not None:
+        conn.execute(
+            "INSERT INTO review_queue (chapter_num, para_seq, issue_type, severity, "
+            "source_stage, reason, status) "
+            "VALUES (?, NULL, 'char_ratio_outlier', 'advisory', 'diagnostic', ?, 'open')",
+            (chapter_num, diagnostic.reason),
+        )
+    conn.execute(
+        "UPDATE book_meta SET content_version = content_version + 1, "
+        "chapters_since_backup = chapters_since_backup + ?, "
+        "last_error_stage = NULL, last_error_message = NULL, "
+        "last_error_log_path = NULL WHERE id = 1",
+        (int(first_publication),),
+    )
+    content_version = conn.execute("SELECT content_version FROM book_meta WHERE id = 1").fetchone()[
+        0
+    ]
+    return diagnostic, content_version
 
 
 def translate_chapter(
@@ -688,27 +788,13 @@ def translate_chapter(
                         on_overflow_fallback=log_alignment_fallback,
                     )
                 except AlignmentInvariantError as exc:
-                    offending = set(exc.offending_source_seqs)
-                    retry_indices = _offending_section_indices(live_sections, offending)
-                    if not retry_indices or any(
-                        live_sections[index].attempts >= MAX_STRUCTURAL_ATTEMPTS
-                        for index in retry_indices
+                    if not _retry_alignment_failure(
+                        live_sections,
+                        exc,
+                        log_context=log_context,
+                        proofread=False,
                     ):
                         raise
-                    for index in retry_indices:
-                        live_sections[index].draft = None
-                        live_sections[index].output_tokens = None
-                    log_context.log(
-                        stage="alignment",
-                        outcome="retry",
-                        reason=str(exc),
-                        attempt=live_sections[min(retry_indices)].attempts,
-                        message=(
-                            f"chapter {chapter_num}: alignment invariant failure; retrying "
-                            f"{len(retry_indices)} offending section(s)"
-                        ),
-                        retry_section_count=len(retry_indices),
-                    )
                 else:
                     break
             if no_review:
@@ -750,7 +836,6 @@ def translate_chapter(
         prose_json = json.dumps(assembled, ensure_ascii=False)
         alignment_json = alignment.model_dump_json()
         if no_review:
-            diagnostic = None
             with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
                 _write_draft_checkpoint(
                     conn,
@@ -761,46 +846,16 @@ def translate_chapter(
                     translation_model=translation_model,
                     live_sections=live_sections,
                 )
-                # Char-ratio diagnostics apply to final_prose commits only (never Tx 1 drafts).
-                diagnostic = evaluate_char_ratio_diagnostic(
+                assert extracted_memory is not None
+                diagnostic, content_version = _finalize_chapter_commit(
                     conn,
                     chapter_num=chapter_num,
                     source_texts=[paragraph.text for paragraph in source],
                     target_texts=assembled,
-                )
-                first_publication = conn.execute(
-                    "SELECT final_prose IS NULL FROM chapters WHERE chapter_num = ?",
-                    (chapter_num,),
-                ).fetchone()[0]
-                conn.execute(
-                    "UPDATE chapters SET final_prose = ?, final_alignment = ? "
-                    "WHERE chapter_num = ?",
-                    (prose_json, alignment_json, chapter_num),
-                )
-                assert extracted_memory is not None
-                glossary.apply_chapter_memory_replacement(
-                    conn,
-                    chapter_num=chapter_num,
+                    prose_json=prose_json,
+                    alignment_json=alignment_json,
                     memory=extracted_memory,
                 )
-                if diagnostic is not None:
-                    conn.execute(
-                        "INSERT INTO review_queue (chapter_num, para_seq, issue_type, severity, "
-                        "source_stage, reason, status) "
-                        "VALUES (?, NULL, 'char_ratio_outlier', 'advisory', 'diagnostic', ?, "
-                        "'open')",
-                        (chapter_num, diagnostic.reason),
-                    )
-                conn.execute(
-                    "UPDATE book_meta SET content_version = content_version + 1, "
-                    "chapters_since_backup = chapters_since_backup + ?, "
-                    "last_error_stage = NULL, last_error_message = NULL, "
-                    "last_error_log_path = NULL WHERE id = 1",
-                    (first_publication,),
-                )
-                content_version = conn.execute(
-                    "SELECT content_version FROM book_meta WHERE id = 1"
-                ).fetchone()[0]
             log_context.log(
                 stage="commit",
                 outcome="committed",
@@ -931,21 +986,29 @@ def translate_chapter(
                         proofread = proofread_section(
                             client=client,
                             editor_model=editor_model,
-                            source_paragraphs=source,
-                            draft_paragraphs=draft_paragraphs,
-                            target_source_seqs=[paragraph.seq for paragraph in edit_section.part],
-                            target_lang=target_lang,
-                            section_index=index + 1,
-                            original_heading=row[0] if index == 0 else None,
-                            draft_heading=heading if index == 0 else None,
-                            draft_alignment=draft_alignment,
-                            chapter_context=chapter_context,
-                            editor_input_budget=editor_input_budget,
+                            request=ProofreadRequest(
+                                source_paragraphs=source,
+                                draft_paragraphs=draft_paragraphs,
+                                target_source_seqs=[
+                                    paragraph.seq for paragraph in edit_section.part
+                                ],
+                                target_lang=target_lang,
+                                section_index=index + 1,
+                                original_heading=row[0] if index == 0 else None,
+                                draft_heading=heading if index == 0 else None,
+                                draft_alignment=draft_alignment,
+                                chapter_context=chapter_context,
+                                editor_input_budget=editor_input_budget,
+                            ),
                         )
                     except WorkerTruncationError:
-                        if len(edit_section.part) <= 1:
-                            raise
-                        left, right = split_section_in_half(edit_section.part)
+                        try:
+                            left, right = split_edit_section_in_half(
+                                edit_section.part, draft_alignment=draft_alignment
+                            )
+                        except ValueError as exc:
+                            _halt_chapter(log_context, paths, stage=stage, exc=exc)
+                            raise RunnerHaltError(str(exc), stage=stage) from exc
                         log_context.log(
                             stage="proofread",
                             outcome="halved",
@@ -1034,29 +1097,13 @@ def translate_chapter(
                     on_overflow_fallback=log_alignment_fallback,
                 )
             except AlignmentInvariantError as exc:
-                offending = set(exc.offending_source_seqs)
-                retry_indices = _offending_section_indices(
-                    edit_sections, offending, fallback_all=True
-                )
-                if any(
-                    edit_sections[section_index].attempts >= MAX_STRUCTURAL_ATTEMPTS
-                    for section_index in retry_indices
+                if not _retry_alignment_failure(
+                    edit_sections,
+                    exc,
+                    log_context=log_context,
+                    proofread=True,
                 ):
                     raise
-                for section_index in retry_indices:
-                    edit_sections[section_index].prose = None
-                    edit_sections[section_index].output_tokens = None
-                log_context.log(
-                    stage="proofread",
-                    outcome="retry",
-                    reason=str(exc),
-                    attempt=edit_sections[min(retry_indices)].attempts,
-                    message=(
-                        f"chapter {chapter_num}: proofread alignment invariant failure; "
-                        f"retrying {len(retry_indices)} offending edit section(s)"
-                    ),
-                    retry_section_count=len(retry_indices),
-                )
             else:
                 break
         stage = "memory"
@@ -1098,22 +1145,17 @@ def translate_chapter(
     assert extracted_memory is not None
     revised_prose_json = json.dumps(assembled_revised, ensure_ascii=False)
     revised_alignment_json = revised_alignment.model_dump_json()
-    diagnostic = None
     with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
-        prior_final_null = conn.execute(
-            "SELECT final_prose IS NULL FROM chapters WHERE chapter_num = ?",
-            (chapter_num,),
-        ).fetchone()[0]
-        diagnostic = evaluate_char_ratio_diagnostic(
+        diagnostic, content_version = _finalize_chapter_commit(
             conn,
             chapter_num=chapter_num,
             source_texts=[paragraph.text for paragraph in source],
             target_texts=assembled_revised,
-        )
-        conn.execute(
-            "UPDATE chapters SET final_prose = ?, final_alignment = ?, translated_heading = ?, "
-            "proofread_status = 'completed' WHERE chapter_num = ?",
-            (revised_prose_json, revised_alignment_json, revised_heading, chapter_num),
+            prose_json=revised_prose_json,
+            alignment_json=revised_alignment_json,
+            memory=extracted_memory,
+            translated_heading=revised_heading,
+            proofread_completed=True,
         )
         for edit_section in edit_sections:
             source_units = estimate_paragraphs_units(edit_section.part)
@@ -1130,28 +1172,6 @@ def translate_chapter(
                 source_units=source_units,
                 reported_output_tokens=edit_section.output_tokens,
             )
-        glossary.apply_chapter_memory_replacement(
-            conn,
-            chapter_num=chapter_num,
-            memory=extracted_memory,
-        )
-        if diagnostic is not None:
-            conn.execute(
-                "INSERT INTO review_queue (chapter_num, para_seq, issue_type, severity, "
-                "source_stage, reason, status) "
-                "VALUES (?, NULL, 'char_ratio_outlier', 'advisory', 'diagnostic', ?, 'open')",
-                (chapter_num, diagnostic.reason),
-            )
-        conn.execute(
-            "UPDATE book_meta SET content_version = content_version + 1, "
-            "chapters_since_backup = chapters_since_backup + ?, "
-            "last_error_stage = NULL, last_error_message = NULL, "
-            "last_error_log_path = NULL WHERE id = 1",
-            (int(prior_final_null),),
-        )
-        content_version = conn.execute(
-            "SELECT content_version FROM book_meta WHERE id = 1"
-        ).fetchone()[0]
     log_context.log(
         stage="commit",
         outcome="committed",
