@@ -19,7 +19,12 @@ from retranslator.constants import (
 )
 from retranslator.omp_client import OmpClient, WorkerError
 from retranslator.prepare import prepare_book
-from retranslator.translation import DraftFormatError, SourceParagraph, draft_section
+from retranslator.translation import (
+    DraftFormatError,
+    SourceParagraph,
+    decode_prose_paragraphs,
+    draft_section,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +100,7 @@ def evaluate_char_ratio_diagnostic(
         source = [text for (text,) in conn.execute(
             "SELECT text FROM source_paragraphs WHERE chapter_num = ? ORDER BY seq",
             (other_num,))]
-        ratio = compute_char_ratio(source, export.decode_prose_paragraphs(final_prose))
+        ratio = compute_char_ratio(source, decode_prose_paragraphs(final_prose))
         if ratio is not None:
             baseline.append(ratio)
     if len(baseline) < CHAR_RATIO_MIN_CHAPTERS:
@@ -113,6 +118,17 @@ def evaluate_char_ratio_diagnostic(
     return CharRatioDiagnostic(current_ratio, median, relative, reason)
 
 
+def _load_source_paragraphs(conn, chapter_num: int) -> list[SourceParagraph]:
+    return [
+        SourceParagraph(seq, text, bool(scene))
+        for seq, text, scene in conn.execute(
+            "SELECT seq, text, is_scene_break FROM source_paragraphs "
+            "WHERE chapter_num = ? ORDER BY seq",
+            (chapter_num,),
+        )
+    ]
+
+
 def translate_chapter(
     paths: store.WorkspacePaths, *, chapter_num: int, client: OmpClient,
     translation_model: str, cheap_model: str, target_lang: str, no_review: bool,
@@ -123,9 +139,7 @@ def translate_chapter(
                            (chapter_num,)).fetchone()
         if row is None:
             raise ValueError(f"Chapter {chapter_num} does not exist")
-        source = [SourceParagraph(seq, text, bool(scene)) for seq, text, scene in conn.execute(
-            "SELECT seq, text, is_scene_break FROM source_paragraphs "
-            "WHERE chapter_num = ? ORDER BY seq", (chapter_num,))]
+        source = _load_source_paragraphs(conn, chapter_num)
     parts = list(sections) if sections is not None else [source]
     if not parts or any(not part for part in parts) or [p for part in parts for p in part] != source:
         raise ValueError("Sections must partition the chapter source in order")
@@ -275,10 +289,7 @@ def run_translation(
             sections = None
             if sectioner is not None:
                 with closing(store.open_readonly(paths.db_path)) as conn, store.read_transaction(conn):
-                    source = [SourceParagraph(seq, text, bool(scene))
-                              for seq, text, scene in conn.execute(
-                                  "SELECT seq, text, is_scene_break FROM source_paragraphs "
-                                  "WHERE chapter_num = ? ORDER BY seq", (chapter_num,))]
+                    source = _load_source_paragraphs(conn, chapter_num)
                 sections = sectioner(source)
             results.append(translate_chapter(
                 paths, chapter_num=chapter_num, client=active_client,

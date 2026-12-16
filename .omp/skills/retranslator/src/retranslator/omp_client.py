@@ -267,7 +267,7 @@ def validate_structured_stream[T: BaseModel](
         not isinstance(details, dict)
         or details.get("status") != "success" or "data" not in details
         or details.get("schemaOverridden", False) is not False
-        or details.get("type", "result") != "result"
+        or (details.get("type") is not None and not isinstance(details.get("type"), str))
         or any(later["type"] == "message_end" and later["message"].get("role") == "assistant"
                for later in events[index + 1:])
     ):

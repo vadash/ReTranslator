@@ -113,10 +113,6 @@ def build_alignment_user_payload(
     return ElementTree.tostring(root, encoding="unicode")
 
 
-def alignment_to_json_data(alignment: AlignmentOut) -> dict:
-    return alignment.model_dump()
-
-
 def align_chapter(
     *, client: OmpClient, model_selector: str, source_paragraphs: Sequence[SourceParagraph],
     target_paragraphs: Sequence[str], stage: str = "align",

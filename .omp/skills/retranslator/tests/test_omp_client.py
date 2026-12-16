@@ -443,3 +443,8 @@ def test_structured_rejects_error_yield_superseding_valid_yield():
     )
     with pytest.raises(WorkerSchemaError):
         validate_structured(stream)
+
+
+def test_structured_accepts_terminal_yield_with_non_result_string_type():
+    result = validate_structured(structured_stream(yielded(type="alignment")))
+    assert result.data == AlignmentOut.model_validate(VALID_DATA)

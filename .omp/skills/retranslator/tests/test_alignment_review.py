@@ -117,7 +117,7 @@ def test_draft_uses_packaged_prompt_and_utf8_stdin(language):
         assert payload.findtext("target_language") == language
         assert payload.findtext("source/chapter_heading") == "第1章 初遇"
         if language == "ru":
-            assert translation.FROZEN_RUSSIAN_HUMANIZER in prompt
+            assert FROZEN_RUSSIAN_HUMANIZER in prompt
             for rule in ("Паллад", "§49", "ё", "ты", "вы", "—", "«", "„"):
                 assert rule in prompt
         else:
@@ -292,7 +292,7 @@ def test_structured_alignment_uses_real_worker_contract_and_canonical_storage_da
             client=client, model_selector=SELECTOR, source_paragraphs=source_paragraphs(1),
             target_paragraphs=["Луна.", "Снег."],
         )
-    assert alignment_module.alignment_to_json_data(result) == data
+    assert result.model_dump() == data
 
 
 def test_worker_alignment_is_validated_before_returning():
@@ -319,18 +319,19 @@ def test_scene_break_detection_does_not_accept_prose_or_short_runs(text):
     assert not alignment_module.is_scene_break_text(text)
 
 
+FROZEN_RUSSIAN_HUMANIZER = (
+    "Проверь про себя, как фраза звучит по-русски. Освободи её от калек и канцелярита, "
+    "если они чужды говорящему. В обычной речи «он кивнул» звучит естественнее, чем "
+    "«он произвёл кивок», а в указе «настоящим повелеваю» уместно. Сохраняй ритм и "
+    "нарочитые шероховатости. Испуганное «Я… я не знаю» не приглаживай до «Не знаю». "
+    "Следи за интонацией реплик и дистанцией между собеседниками. Не меняй имя на "
+    "«юношу» ради разнообразия и не объясняй намёк за автора."
+)
+
+
 def test_russian_humanizer_keeps_frozen_editorial_wording():
-    expected = (
-        "Проверь про себя, как фраза звучит по-русски. Освободи её от калек и канцелярита, "
-        "если они чужды говорящему. В обычной речи «он кивнул» звучит естественнее, чем "
-        "«он произвёл кивок», а в указе «настоящим повелеваю» уместно. Сохраняй ритм и "
-        "нарочитые шероховатости. Испуганное «Я… я не знаю» не приглаживай до «Не знаю». "
-        "Следи за интонацией реплик и дистанцией между собеседниками. Не меняй имя на "
-        "«юношу» ради разнообразия и не объясняй намёк за автора."
-    )
     prompt = translation.get_draft_prompt_resource("ru").read_text(encoding="utf-8")
-    assert expected in prompt
-    assert translation.FROZEN_RUSSIAN_HUMANIZER == expected
+    assert FROZEN_RUSSIAN_HUMANIZER in prompt
 
 
 def test_missing_quote_localizes_structural_retry_to_its_source_paragraph():

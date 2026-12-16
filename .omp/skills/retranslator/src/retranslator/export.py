@@ -1,4 +1,3 @@
-import json
 import os
 import tempfile
 import unicodedata
@@ -9,6 +8,7 @@ from pathlib import Path
 
 from retranslator import store
 from retranslator.constants import ENTITY_TYPES
+from retranslator.translation import parse_prose_json_list
 
 
 class OverridesValidationError(ValueError):
@@ -297,28 +297,8 @@ def _render_glossary_text(rows: Sequence[GlossaryRow]) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
-def _parse_prose_json_list(raw: str) -> list[str] | None:
-    stripped = raw.lstrip()
-    if stripped.startswith("["):
-        try:
-            parsed = json.loads(raw)
-        except (json.JSONDecodeError, TypeError):
-            return None
-        if isinstance(parsed, list) and all(isinstance(item, str) for item in parsed):
-            return parsed
-    return None
-
-
-def decode_prose_paragraphs(raw: str) -> list[str]:
-    parsed = _parse_prose_json_list(raw)
-    if parsed is not None:
-        return parsed
-    lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    return [line.strip() for line in lines if line.strip()]
-
-
 def _decode_prose(raw: str) -> str:
-    parsed = _parse_prose_json_list(raw)
+    parsed = parse_prose_json_list(raw)
     if parsed is not None:
         return "\n\n".join(parsed)
     return raw

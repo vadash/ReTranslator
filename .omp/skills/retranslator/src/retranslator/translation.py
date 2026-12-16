@@ -1,3 +1,4 @@
+import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -7,15 +8,6 @@ from xml.etree import ElementTree
 
 from retranslator import get_package_resource
 from retranslator.omp_client import OmpClient
-
-FROZEN_RUSSIAN_HUMANIZER: str = (
-    "Проверь про себя, как фраза звучит по-русски. Освободи её от калек и канцелярита, "
-    "если они чужды говорящему. В обычной речи «он кивнул» звучит естественнее, чем "
-    "«он произвёл кивок», а в указе «настоящим повелеваю» уместно. Сохраняй ритм и "
-    "нарочитые шероховатости. Испуганное «Я… я не знаю» не приглаживай до «Не знаю». "
-    "Следи за интонацией реплик и дистанцией между собеседниками. Не меняй имя на "
-    "«юношу» ради разнообразия и не объясняй намёк за автора."
-)
 
 
 @dataclass(frozen=True)
@@ -37,9 +29,26 @@ class DraftFormatError(ValueError):
     pass
 
 
+def parse_prose_json_list(raw: str) -> list[str] | None:
+    stripped = raw.lstrip()
+    if stripped.startswith("["):
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        if isinstance(parsed, list) and all(isinstance(item, str) for item in parsed):
+            return parsed
+    return None
+
+
 def split_unmarked_paragraphs(text: str) -> list[str]:
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     return [line.strip() for line in lines if line.strip()]
+
+
+def decode_prose_paragraphs(raw: str) -> list[str]:
+    parsed = parse_prose_json_list(raw)
+    return parsed if parsed is not None else split_unmarked_paragraphs(raw)
 
 
 def parse_draft_output(raw_text: str, *, expect_heading: bool) -> tuple[str | None, list[str]]:
