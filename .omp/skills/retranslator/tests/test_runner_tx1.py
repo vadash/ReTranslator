@@ -924,14 +924,21 @@ def test_runner_observability_logs_sectioning_halving_and_fallback(tmp_path, cap
     records = [json.loads(line) for line in log_text.splitlines() if line.strip()]
     assert records
     for record in records:
-        for key in ("timestamp", "book_slug", "chapter_num", "stage", "outcome", "reason"):
+        for key in (
+            "timestamp", "book_slug", "active_range", "chapter_num", "stage", "outcome", "reason",
+        ):
             assert key in record
         assert record["book_slug"] == "novel"
         assert record["chapter_num"] == 1
     outcomes = [record["outcome"] for record in records]
     assert "planned" in outcomes
+    assert "started" in outcomes
     assert "halved" in outcomes
     assert "section_level_fallback" in outcomes
+    assert "committed" in outcomes
+    committed = next(record for record in records if record["outcome"] == "committed")
+    assert committed["stage"] == "commit"
+    assert committed["paragraph_count"] == 6
     planned = next(record for record in records if record["outcome"] == "planned")
     assert planned["section_count"] == 2
     assert planned["cap_units"] == 300

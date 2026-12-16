@@ -157,13 +157,14 @@ class _LiveSection:
 
 
 def _runner_log_event(
-    paths: store.WorkspacePaths, *, chapter_num: int, stage: str, outcome: str,
-    message: str, reason: str | None = None, attempt: int | None = None,
-    **details: object,
+    paths: store.WorkspacePaths, *, chapter_num: int, active_range: str | None,
+    stage: str, outcome: str, message: str, reason: str | None = None,
+    attempt: int | None = None, **details: object,
 ) -> None:
     record = {
         "timestamp": datetime.now(UTC).isoformat(),
         "book_slug": paths.book_path.stem,
+        "active_range": active_range,
         "chapter_num": chapter_num,
         "stage": stage,
         "outcome": outcome,
@@ -183,9 +184,9 @@ def _runner_log_event(
 
 
 def _draft_section_with_retries(
-    *, paths: store.WorkspacePaths, chapter_num: int, client: OmpClient,
-    translation_model: str, target_lang: str, section: _LiveSection,
-    original_heading: str | None, is_first_section: bool,
+    *, paths: store.WorkspacePaths, chapter_num: int, active_range: str | None,
+    client: OmpClient, translation_model: str, target_lang: str,
+    section: _LiveSection, original_heading: str | None, is_first_section: bool,
     preceding_draft_paragraphs: Sequence[str],
 ) -> DraftResult:
     while True:
@@ -202,7 +203,8 @@ def _draft_section_with_retries(
             if section.attempts >= MAX_STRUCTURAL_ATTEMPTS:
                 raise
             _runner_log_event(
-                paths, chapter_num=chapter_num, stage="draft", outcome="retry",
+                paths, chapter_num=chapter_num, active_range=active_range,
+                stage="draft", outcome="retry",
                 reason=str(exc), attempt=section.attempts,
                 message=(
                     f"chapter {chapter_num}: draft format failure on attempt "
@@ -239,11 +241,12 @@ def translate_chapter(
         if row is None:
             raise ValueError(f"Chapter {chapter_num} does not exist")
         source = _load_source_paragraphs(conn, chapter_num)
+        meta_row = conn.execute(
+            "SELECT active_range, output_budget FROM book_meta WHERE id = 1"
+        ).fetchone()
+        active_range = meta_row[0] if meta_row is not None else None
         if output_budget is None:
-            budget_row = conn.execute(
-                "SELECT output_budget FROM book_meta WHERE id = 1"
-            ).fetchone()
-            stored_budget = budget_row[0] if budget_row is not None else None
+            stored_budget = meta_row[1] if meta_row is not None else None
             output_budget = (
                 stored_budget if stored_budget is not None else DEFAULT_OUTPUT_BUDGET_TOKENS
             )
@@ -269,7 +272,8 @@ def translate_chapter(
         raise ValueError("Sections must partition the chapter source in order")
     if decision is None:
         _runner_log_event(
-            paths, chapter_num=chapter_num, stage="sectioning", outcome="planned",
+            paths, chapter_num=chapter_num, active_range=active_range,
+            stage="sectioning", outcome="planned",
             reason="explicit_sections",
             message=f"chapter {chapter_num}: using {len(parts)} explicit section(s)",
             section_count=len(parts),
@@ -287,7 +291,8 @@ def translate_chapter(
             else f"median ratio {decision.median_ratio:.2f}"
         )
         _runner_log_event(
-            paths, chapter_num=chapter_num, stage="sectioning", outcome="planned",
+            paths, chapter_num=chapter_num, active_range=active_range,
+            stage="sectioning", outcome="planned",
             reason=(
                 "calibration_adjusted" if decision.adjusted
                 else ("cold_start" if decision.median_ratio is None else "calibration_unchanged")
@@ -304,8 +309,8 @@ def translate_chapter(
 
     def log_alignment_fallback(fallback: OverflowFallbackResult[AlignmentOut]) -> None:
         _runner_log_event(
-            paths, chapter_num=chapter_num, stage="alignment",
-            outcome="section_level_fallback",
+            paths, chapter_num=chapter_num, active_range=active_range,
+            stage="alignment", outcome="section_level_fallback",
             reason=fallback.fallback_reason or "unknown",
             message=(
                 f"chapter {chapter_num}: alignment overflow fallback "
@@ -330,7 +335,8 @@ def translate_chapter(
                     stage = "draft"
                     try:
                         drafted = _draft_section_with_retries(
-                            paths=paths, chapter_num=chapter_num, client=client,
+                            paths=paths, chapter_num=chapter_num,
+                            active_range=active_range, client=client,
                             translation_model=translation_model, target_lang=target_lang,
                             section=section,
                             original_heading=row[0] if index == 0 else None,
@@ -342,8 +348,9 @@ def translate_chapter(
                             raise
                         left, right = split_section_in_half(section.part)
                         _runner_log_event(
-                            paths, chapter_num=chapter_num, stage="draft",
-                            outcome="halved", reason="length", attempt=section.attempts,
+                            paths, chapter_num=chapter_num, active_range=active_range,
+                            stage="draft", outcome="halved", reason="length",
+                            attempt=section.attempts,
                             message=(
                                 f"chapter {chapter_num}: length truncation on section "
                                 f"{index + 1}; halving {len(section.part)} paragraphs at "
@@ -364,6 +371,16 @@ def translate_chapter(
                 assembled.extend(section.draft)
                 index += 1
             stage = "alignment"
+            _runner_log_event(
+                paths, chapter_num=chapter_num, active_range=active_range,
+                stage="alignment", outcome="started",
+                message=(
+                    f"chapter {chapter_num}: aligning {len(assembled)} paragraph(s) "
+                    f"across {len(live_sections)} section(s)"
+                ),
+                section_count=len(live_sections),
+                paragraph_count=len(assembled),
+            )
             try:
                 alignment = align_chapter(
                     client=client, model_selector=cheap_model,
@@ -389,7 +406,8 @@ def translate_chapter(
                     live_sections[index].draft = None
                     live_sections[index].output_tokens = None
                 _runner_log_event(
-                    paths, chapter_num=chapter_num, stage="alignment", outcome="retry",
+                    paths, chapter_num=chapter_num, active_range=active_range,
+                    stage="alignment", outcome="retry",
                     reason=str(exc), attempt=live_sections[min(retry_indices)].attempts,
                     message=(
                         f"chapter {chapter_num}: alignment invariant failure; retrying "
@@ -402,7 +420,8 @@ def translate_chapter(
     except (WorkerError, AlignmentInvariantError, DraftFormatError) as exc:
         log_path = exc.log_path if isinstance(exc, WorkerError) else None
         _runner_log_event(
-            paths, chapter_num=chapter_num, stage=stage, outcome="halted",
+            paths, chapter_num=chapter_num, active_range=active_range,
+            stage=stage, outcome="halted",
             reason=str(exc),
             message=f"chapter {chapter_num}: halted at stage {stage}: {exc}",
             error_log_path=str(log_path) if log_path is not None else None,
@@ -462,6 +481,17 @@ def translate_chapter(
                      "last_error_log_path = NULL WHERE id = 1")
         content_version = conn.execute(
             "SELECT content_version FROM book_meta WHERE id = 1").fetchone()[0]
+    _runner_log_event(
+        paths, chapter_num=chapter_num, active_range=active_range,
+        stage="commit", outcome="committed",
+        message=(
+            f"chapter {chapter_num}: committed draft ({len(assembled)} paragraph(s), "
+            f"content_version={content_version})"
+        ),
+        section_count=len(live_sections),
+        paragraph_count=len(assembled),
+        content_version=content_version,
+    )
     published = False
     if no_review:
         overrides_hash = store.compute_overrides_sha256(paths.overrides_path)
@@ -472,11 +502,27 @@ def translate_chapter(
                 "Export skipped for locked or unwritable output %s (stale published_version): %s",
                 paths.output_txt_path(target_lang), exc,
             )
+            _runner_log_event(
+                paths, chapter_num=chapter_num, active_range=active_range,
+                stage="export", outcome="stale_output", reason=str(exc),
+                message=(
+                    f"chapter {chapter_num}: export skipped for locked or unwritable output"
+                ),
+            )
         else:
             with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
                 conn.execute("UPDATE book_meta SET published_version = ?, overrides_sha256 = ? "
                              "WHERE id = 1", (content_version, overrides_hash))
             published = True
+            _runner_log_event(
+                paths, chapter_num=chapter_num, active_range=active_range,
+                stage="export", outcome="published",
+                message=(
+                    f"chapter {chapter_num}: published output "
+                    f"(published_version={content_version})"
+                ),
+                published_version=content_version,
+            )
     return ChapterRunResult(chapter_num, heading, len(assembled), published, diagnostic)
 
 
