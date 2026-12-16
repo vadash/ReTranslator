@@ -8,10 +8,11 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from retranslator import alignment as alignment_module
+from retranslator import sectioning as sectioning_module
 from retranslator import translation
 from retranslator.alignment import AlignmentInvariantError, validate_alignment
 from retranslator.contracts import AlignmentOut, AlignmentRow
-from retranslator.omp_client import OmpClient
+from retranslator.omp_client import OmpClient, WorkerTruncationError
 from retranslator.translation import DraftFormatError, parse_draft_output
 
 
@@ -106,6 +107,21 @@ def worker_stream(*, text="", data=None):
             }},
         })
     events.append({"type": "agent_end", "isTerminal": True})
+    return "\n".join(json.dumps(event, ensure_ascii=False) for event in events).encode("utf-8")
+
+
+def truncated_worker_stream():
+    message = {
+        "type": "message_end", "message": {
+            "role": "assistant", "provider": "opencode-go", "model": "deepseek-v4.1-flash",
+            "stopReason": "length", "usage": {"output": 17},
+            "content": [{"type": "text", "text": ""}],
+        },
+    }
+    events = [
+        {"type": "agent_start"}, message,
+        {"type": "agent_end", "isTerminal": True},
+    ]
     return "\n".join(json.dumps(event, ensure_ascii=False) for event in events).encode("utf-8")
 
 
@@ -342,6 +358,415 @@ def test_missing_quote_localizes_structural_retry_to_its_source_paragraph():
         validate_alignment(alignment_rows([(1, [1]), (2, [2]), (3, [3])], ["雪停了。"]),
                            sources, ["Луна.", "Снег.", "Ветер."])
     assert caught.value.offending_source_seqs == (2,)
+
+
+def test_section_overflow_helper_uses_chapter_call_within_budget():
+    calls = []
+
+    def run_chapter():
+        calls.append("chapter")
+        return "chapter"
+
+    def run_section(section):
+        calls.append(section)
+        return section
+
+    payload = "short"
+    estimated = sectioning_module.estimate_tokens(payload)
+    result = sectioning_module.run_with_section_overflow_fallback(
+        chapter_payload_text=payload, run_chapter=run_chapter, sections=["a", "b"],
+        run_section=run_section, merge=lambda results: "/".join(results),
+        input_budget=estimated,
+    )
+
+    assert result == sectioning_module.OverflowFallbackResult(
+        data="chapter", used_fallback=False, fallback_reason=None, section_count=2,
+        estimated_input_tokens=estimated,
+    )
+    assert calls == ["chapter"]
+
+
+def test_section_overflow_helper_skips_chapter_when_payload_exceeds_budget():
+    calls = []
+
+    def run_chapter():
+        raise AssertionError("chapter call must be skipped on input budget overflow")
+
+    def run_section(section):
+        calls.append(section)
+        return f"{section}!"
+
+    payload = "a" * 400
+    estimated = sectioning_module.estimate_tokens(payload)
+    result = sectioning_module.run_with_section_overflow_fallback(
+        chapter_payload_text=payload, run_chapter=run_chapter, sections=["a", "b"],
+        run_section=run_section, merge=lambda results: "/".join(results),
+        input_budget=estimated - 1,
+    )
+
+    assert result == sectioning_module.OverflowFallbackResult(
+        data="a!/b!", used_fallback=True, fallback_reason="input_budget", section_count=2,
+        estimated_input_tokens=estimated,
+    )
+    assert calls == ["a", "b"]
+
+
+@pytest.mark.parametrize("sections", [(), ("only",)])
+def test_section_overflow_helper_calls_chapter_when_budget_exceeded_without_multiple_sections(
+    sections,
+):
+    calls = []
+
+    def run_chapter():
+        calls.append("chapter")
+        return "chapter"
+
+    def run_section(section):
+        raise AssertionError("single-section fallback must not run")
+
+    result = sectioning_module.run_with_section_overflow_fallback(
+        chapter_payload_text="a" * 400, run_chapter=run_chapter, sections=sections,
+        run_section=run_section, merge=lambda results: results[0], input_budget=1,
+    )
+
+    assert result == sectioning_module.OverflowFallbackResult(
+        data="chapter", used_fallback=False, fallback_reason=None, section_count=1,
+        estimated_input_tokens=sectioning_module.estimate_tokens("a" * 400),
+    )
+    assert calls == ["chapter"]
+
+
+def test_section_overflow_helper_falls_back_when_chapter_call_truncates():
+    calls = []
+
+    def run_chapter():
+        calls.append("chapter")
+        raise WorkerTruncationError("length")
+
+    def run_section(section):
+        calls.append(section)
+        return section
+
+    result = sectioning_module.run_with_section_overflow_fallback(
+        chapter_payload_text="short", run_chapter=run_chapter, sections=["a", "b"],
+        run_section=run_section, merge=lambda results: "".join(results), input_budget=10_000,
+    )
+
+    assert result.used_fallback is True
+    assert result.fallback_reason == "truncation"
+    assert result.data == "ab"
+    assert result.section_count == 2
+    assert calls == ["chapter", "a", "b"]
+
+
+@pytest.mark.parametrize("sections", [(), ("only",)])
+def test_section_overflow_helper_reraises_chapter_truncation_without_multiple_sections(sections):
+    def run_chapter():
+        raise WorkerTruncationError("length")
+
+    def run_section(section):
+        raise AssertionError("single-section fallback must not run")
+
+    with pytest.raises(WorkerTruncationError):
+        sectioning_module.run_with_section_overflow_fallback(
+            chapter_payload_text="short", run_chapter=run_chapter, sections=sections,
+            run_section=run_section, merge=lambda results: results[0], input_budget=10_000,
+        )
+
+
+def test_section_overflow_helper_propagates_section_truncation():
+    def run_chapter():
+        raise AssertionError("chapter call must be skipped on input budget overflow")
+
+    def run_section(section):
+        raise WorkerTruncationError(f"section {section} truncated")
+
+    with pytest.raises(WorkerTruncationError, match="section a truncated"):
+        sectioning_module.run_with_section_overflow_fallback(
+            chapter_payload_text="a" * 400, run_chapter=run_chapter, sections=["a", "b"],
+            run_section=run_section, merge=lambda results: results[0], input_budget=1,
+        )
+
+
+def test_merge_section_alignments_shifts_indices_and_combines_missing_quotes():
+    section_a = alignment_rows(
+        [(1, [1]), (2, [2]), (3, [3, 4]), (4, [5]), (5, [6])], ["Источник 1."],
+    )
+    section_b = alignment_rows(
+        [(1, [1, 2]), (2, [3]), (3, [4]), (4, [5]), (5, [5])], ["Источник 7."],
+    )
+
+    merged = alignment_module.merge_section_alignments([
+        (section_a, 5, 6),
+        (section_b, 5, 5),
+    ])
+
+    assert merged == AlignmentOut(
+        alignments=[
+            AlignmentRow(source_seq=1, target_seqs=[1]),
+            AlignmentRow(source_seq=2, target_seqs=[2]),
+            AlignmentRow(source_seq=3, target_seqs=[3, 4]),
+            AlignmentRow(source_seq=4, target_seqs=[5]),
+            AlignmentRow(source_seq=5, target_seqs=[6]),
+            AlignmentRow(source_seq=6, target_seqs=[7, 8]),
+            AlignmentRow(source_seq=7, target_seqs=[9]),
+            AlignmentRow(source_seq=8, target_seqs=[10]),
+            AlignmentRow(source_seq=9, target_seqs=[11]),
+            AlignmentRow(source_seq=10, target_seqs=[11]),
+        ],
+        missing_source_quotes=["Источник 1.", "Источник 7."],
+    )
+    validated = merged.model_copy(update={"missing_source_quotes": []})
+    assert validate_alignment(
+        validated, source_paragraphs(10), [f"Цель {seq}." for seq in range(1, 12)],
+    ) is validated
+
+
+@pytest.mark.parametrize("local_target, target_count, expected_offending", [
+    (7, 6, 1),
+    (0, 6, 1),
+    (-1, 6, 1),
+])
+def test_merge_section_alignments_rejects_local_target_outside_section_range(
+    local_target, target_count, expected_offending,
+):
+    with pytest.raises(AlignmentInvariantError) as caught:
+        alignment_module.merge_section_alignments([
+            (alignment_rows([(1, [local_target])]), 5, target_count),
+            (alignment_rows([(1, [1])]), 5, 5),
+        ])
+    assert caught.value.offending_source_seqs == (expected_offending,)
+
+
+def test_merge_section_alignments_maps_section_target_overflow_to_chapter_source():
+    section_a = alignment_rows([(1, [1]), (2, [2])])
+    section_b = alignment_rows([(2, [2])])
+
+    with pytest.raises(AlignmentInvariantError) as caught:
+        alignment_module.merge_section_alignments([
+            (section_a, 2, 2),
+            (section_b, 2, 1),
+        ])
+
+    assert caught.value.offending_source_seqs == (4,)
+
+
+@pytest.mark.parametrize("section_source_seq, expected_offending", [(2, 3), (3, 3)])
+def test_merge_section_alignments_rejects_local_source_outside_section_range(
+    section_source_seq, expected_offending,
+):
+    with pytest.raises(AlignmentInvariantError) as caught:
+        alignment_module.merge_section_alignments([
+            (alignment_rows([(1, [1]), (2, [2])]), 2, 2),
+            (alignment_rows([(section_source_seq, [1])]), 1, 1),
+        ])
+    assert caught.value.offending_source_seqs == (expected_offending,)
+
+
+def test_align_chapter_falls_back_to_section_alignment_when_payload_exceeds_input_budget():
+    observed = []
+    section_a_data = {
+        "alignments": [
+            {"source_seq": 1, "target_seqs": [1]},
+            {"source_seq": 2, "target_seqs": [2]},
+            {"source_seq": 3, "target_seqs": [3, 4]},
+            {"source_seq": 4, "target_seqs": [5]},
+            {"source_seq": 5, "target_seqs": [6]},
+        ],
+        "missing_source_quotes": [],
+    }
+    section_b_data = {
+        "alignments": [
+            {"source_seq": 1, "target_seqs": [1, 2]},
+            {"source_seq": 2, "target_seqs": [3]},
+            {"source_seq": 3, "target_seqs": [4]},
+            {"source_seq": 4, "target_seqs": [5]},
+            {"source_seq": 5, "target_seqs": [5]},
+        ],
+        "missing_source_quotes": [],
+    }
+
+    sources = source_paragraphs(10)
+    targets = ["Текст."] * 11
+    expected_payload = alignment_module.build_alignment_user_payload(sources, targets)
+    budget = sectioning_module.estimate_tokens(expected_payload) - 1
+
+    def run(argv, **kwargs):
+        root = ElementTree.fromstring(kwargs["input"].decode("utf-8"))
+        source_nodes = root.find("source_paragraphs")
+        if len(source_nodes) == 10:
+            raise AssertionError("chapter call must be skipped on input budget overflow")
+        first_source = source_nodes[0].text
+        observed.append(first_source)
+        data = section_a_data if first_source == "Источник 1." else section_b_data
+        return subprocess.CompletedProcess(argv, 0, worker_stream(data=data), b"")
+
+    fallbacks = []
+    with OmpClient(subprocess_runner=run) as client:
+        result = alignment_module.align_chapter(
+            client=client, model_selector=SELECTOR, source_paragraphs=sources,
+            target_paragraphs=targets,
+            section_slices=[
+                (sources[:5], targets[:6]),
+                alignment_module.SectionAlignmentSlice(
+                    tuple(sources[5:]), tuple(targets[6:]),
+                ),
+            ],
+            input_budget=budget, on_overflow_fallback=fallbacks.append,
+        )
+
+    assert observed == ["Источник 1.", "Источник 6."]
+    assert len(fallbacks) == 1
+    assert fallbacks[0].data is result
+    assert fallbacks[0].used_fallback is True
+    assert fallbacks[0].fallback_reason == "input_budget"
+    assert fallbacks[0].section_count == 2
+    assert fallbacks[0].estimated_input_tokens == sectioning_module.estimate_tokens(expected_payload)
+    assert fallbacks[0].estimated_input_tokens > budget
+    assert [(row.source_seq, row.target_seqs) for row in result.alignments] == [
+        (1, [1]), (2, [2]), (3, [3, 4]), (4, [5]), (5, [6]),
+        (6, [7, 8]), (7, [9]), (8, [10]), (9, [11]), (10, [11]),
+    ]
+
+
+def test_align_chapter_validates_merged_chapter_invariants_after_fallback():
+    sources = source_paragraphs(2)
+    targets = ["Текст."] * 3
+    data = {"alignments": [{"source_seq": 1, "target_seqs": [1]}],
+            "missing_source_quotes": []}
+
+    def run(argv, **kwargs):
+        root = ElementTree.fromstring(kwargs["input"].decode("utf-8"))
+        if len(root.find("source_paragraphs")) == 2:
+            raise AssertionError("chapter call must be skipped on input budget overflow")
+        return subprocess.CompletedProcess(argv, 0, worker_stream(data=data), b"")
+
+    with OmpClient(subprocess_runner=run) as client, pytest.raises(
+        AlignmentInvariantError,
+    ) as caught:
+        alignment_module.align_chapter(
+            client=client, model_selector=SELECTOR, source_paragraphs=sources,
+            target_paragraphs=targets,
+            section_slices=[(sources[:1], targets[:2]), (sources[1:], targets[2:])],
+            input_budget=1,
+        )
+
+    assert caught.value.offending_source_seqs == (1, 2)
+
+
+def test_align_chapter_falls_back_to_sections_when_chapter_call_truncates():
+    observed = []
+    section_a_data = {
+        "alignments": [{"source_seq": 1, "target_seqs": [1]}],
+        "missing_source_quotes": [],
+    }
+    section_b_data = {
+        "alignments": [{"source_seq": 1, "target_seqs": [1]}],
+        "missing_source_quotes": [],
+    }
+
+    def run(argv, **kwargs):
+        root = ElementTree.fromstring(kwargs["input"].decode("utf-8"))
+        source_paragraphs_node = root.find("source_paragraphs")
+        if len(source_paragraphs_node) == 2:
+            observed.append("chapter")
+            return subprocess.CompletedProcess(argv, 0, truncated_worker_stream(), b"")
+        first_source = source_paragraphs_node[0].text
+        observed.append(first_source)
+        data = section_a_data if first_source == "Источник 1." else section_b_data
+        return subprocess.CompletedProcess(argv, 0, worker_stream(data=data), b"")
+
+    fallbacks = []
+    sources = source_paragraphs(2)
+    with OmpClient(subprocess_runner=run) as client:
+        result = alignment_module.align_chapter(
+            client=client, model_selector=SELECTOR, source_paragraphs=sources,
+            target_paragraphs=["Текст.", "Текст."],
+            section_slices=[(sources[:1], ["Текст."]), (sources[1:], ["Текст."])],
+            input_budget=10**6, on_overflow_fallback=fallbacks.append,
+        )
+
+    assert observed == ["chapter", "Источник 1.", "Источник 2."]
+    assert len(fallbacks) == 1
+    assert fallbacks[0].fallback_reason == "truncation"
+    assert fallbacks[0].section_count == 2
+    assert [(row.source_seq, row.target_seqs) for row in result.alignments] == [
+        (1, [1]), (2, [2]),
+    ]
+
+
+@pytest.mark.parametrize("section_kind", ["none", "empty", "single"])
+def test_align_chapter_reraises_truncation_when_cannot_split_into_multiple_sections(
+    section_kind,
+):
+    calls = []
+    sources = source_paragraphs(2)
+    if section_kind == "none":
+        slices = None
+    elif section_kind == "empty":
+        slices = ()
+    else:
+        slices = [(sources, ["Текст.", "Текст."])]
+
+    def run(argv, **kwargs):
+        calls.append(True)
+        return subprocess.CompletedProcess(argv, 0, truncated_worker_stream(), b"")
+
+    with OmpClient(subprocess_runner=run) as client, pytest.raises(WorkerTruncationError):
+        alignment_module.align_chapter(
+            client=client, model_selector=SELECTOR, source_paragraphs=sources,
+            target_paragraphs=["Текст.", "Текст."], section_slices=slices, input_budget=1,
+        )
+
+    assert calls == [True]
+
+
+@pytest.mark.parametrize("mismatch", ["source", "target"])
+def test_align_chapter_rejects_mismatched_section_slices_before_worker_call(mismatch):
+    calls = []
+    sources = source_paragraphs(4)
+    targets = ["Текст."] * 4
+    sections = (
+        [(sources[:2], targets[:2]), (sources[2:], targets[2:3])]
+        if mismatch == "target"
+        else [(sources[:2], targets[:2]), (sources[1:], targets[2:])]
+    )
+
+    def run(argv, **kwargs):
+        calls.append(True)
+        return subprocess.CompletedProcess(argv, 0, worker_stream(data={}), b"")
+
+    with OmpClient(subprocess_runner=run) as client, pytest.raises(ValueError):
+        alignment_module.align_chapter(
+            client=client, model_selector=SELECTOR, source_paragraphs=sources,
+            target_paragraphs=targets, section_slices=sections,
+        )
+
+    assert calls == []
+
+
+def test_align_chapter_rejects_section_fallback_truncation():
+    calls = []
+    sources = source_paragraphs(2)
+
+    def run(argv, **kwargs):
+        root = ElementTree.fromstring(kwargs["input"].decode("utf-8"))
+        source_paragraphs_node = root.find("source_paragraphs")
+        if len(source_paragraphs_node) == 2:
+            calls.append("chapter")
+            return subprocess.CompletedProcess(argv, 0, truncated_worker_stream(), b"")
+        calls.append("section")
+        return subprocess.CompletedProcess(argv, 0, truncated_worker_stream(), b"")
+
+    with OmpClient(subprocess_runner=run) as client, pytest.raises(WorkerTruncationError):
+        alignment_module.align_chapter(
+            client=client, model_selector=SELECTOR, source_paragraphs=sources,
+            target_paragraphs=["Текст.", "Текст."],
+            section_slices=[(sources[:1], ["Текст."]), (sources[1:], ["Текст."])],
+            input_budget=10**6,
+        )
+
+    assert calls == ["chapter", "section"]
 
 
 @pytest.mark.parametrize("heading, first", [(None, True), (" \t", True), ("第1章", False)])

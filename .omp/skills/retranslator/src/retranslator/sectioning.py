@@ -1,11 +1,12 @@
 import math
 import statistics
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import overload
+from typing import Literal, overload
 
 from retranslator.constants import (
     CALIBRATION_MIN_SAMPLES,
+    CHEAP_MODEL_INPUT_BUDGET_TOKENS,
     CJK_SOURCE_UNIT_WEIGHT,
     CJK_TOKEN_WEIGHT,
     CYRILLIC_SOURCE_UNIT_WEIGHT,
@@ -17,6 +18,7 @@ from retranslator.constants import (
     PROMPT_FRAMING_OVERHEAD_TOKENS,
     SCENE_BREAK_SNAP_PARAGRAPHS,
 )
+from retranslator.omp_client import WorkerTruncationError
 from retranslator.translation import SourceParagraph
 
 _CJK_RANGES = (
@@ -49,6 +51,15 @@ class CalibrationDecision:
     sample_count: int
     median_ratio: float | None
     adjusted: bool
+
+
+@dataclass(frozen=True, slots=True)
+class OverflowFallbackResult[T]:
+    data: T
+    used_fallback: bool
+    fallback_reason: Literal["input_budget", "truncation"] | None
+    section_count: int
+    estimated_input_tokens: int
 
 
 @overload
@@ -129,6 +140,43 @@ def estimate_tokens(
         latin=LATIN_TOKEN_WEIGHT,
     )
     return math.ceil(framing_overhead + body)
+
+
+def _run_sections[T, S](
+    sections: Sequence[S], run_section: Callable[[S], T], merge: Callable[[Sequence[T]], T],
+) -> T:
+    return merge([run_section(section) for section in sections])
+
+
+def run_with_section_overflow_fallback[T, S](
+    chapter_payload_text: str, run_chapter: Callable[[], T], sections: Sequence[S],
+    run_section: Callable[[S], T], merge: Callable[[Sequence[T]], T],
+    input_budget: int = CHEAP_MODEL_INPUT_BUDGET_TOKENS,
+) -> OverflowFallbackResult[T]:
+    if input_budget <= 0:
+        raise ValueError("input_budget must be greater than zero")
+    estimated_tokens = estimate_tokens(chapter_payload_text)
+    section_count = len(sections)
+    if section_count >= 2 and estimated_tokens > input_budget:
+        return OverflowFallbackResult(
+            data=_run_sections(sections, run_section, merge), used_fallback=True,
+            fallback_reason="input_budget", section_count=section_count,
+            estimated_input_tokens=estimated_tokens,
+        )
+    try:
+        data = run_chapter()
+    except WorkerTruncationError:
+        if section_count < 2:
+            raise
+        return OverflowFallbackResult(
+            data=_run_sections(sections, run_section, merge), used_fallback=True,
+            fallback_reason="truncation", section_count=section_count,
+            estimated_input_tokens=estimated_tokens,
+        )
+    return OverflowFallbackResult(
+        data=data, used_fallback=False, fallback_reason=None,
+        section_count=max(1, section_count), estimated_input_tokens=estimated_tokens,
+    )
 
 
 def _snap_boundary(

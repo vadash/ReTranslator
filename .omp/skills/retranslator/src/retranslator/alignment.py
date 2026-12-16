@@ -1,14 +1,27 @@
 import re
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from importlib.resources import as_file
 from itertools import pairwise
+from pathlib import Path
 from xml.etree import ElementTree
 
 from retranslator import get_package_resource
-from retranslator.contracts import AlignmentOut
+from retranslator.constants import CHEAP_MODEL_INPUT_BUDGET_TOKENS
+from retranslator.contracts import AlignmentOut, AlignmentRow
 from retranslator.omp_client import OmpClient
+from retranslator.sectioning import (
+    OverflowFallbackResult,
+    run_with_section_overflow_fallback,
+)
 from retranslator.translation import SourceParagraph
+
+
+@dataclass(frozen=True, slots=True)
+class SectionAlignmentSlice:
+    source_paragraphs: tuple[SourceParagraph, ...]
+    target_paragraphs: tuple[str, ...]
 
 
 def is_scene_break_text(text: str) -> bool:
@@ -113,14 +126,131 @@ def build_alignment_user_payload(
     return ElementTree.tostring(root, encoding="unicode")
 
 
+def _normalize_section_slices(
+    section_slices: Sequence[SectionAlignmentSlice | tuple[Sequence[SourceParagraph], Sequence[str]]] | None,
+    source_paragraphs: Sequence[SourceParagraph], target_paragraphs: Sequence[str],
+) -> tuple[SectionAlignmentSlice, ...]:
+    if not section_slices:
+        return ()
+    normalized: list[SectionAlignmentSlice] = []
+    for item in section_slices:
+        if isinstance(item, SectionAlignmentSlice):
+            normalized.append(SectionAlignmentSlice(
+                tuple(item.source_paragraphs), tuple(item.target_paragraphs),
+            ))
+        else:
+            normalized.append(SectionAlignmentSlice(tuple(item[0]), tuple(item[1])))
+    slices = tuple(normalized)
+    flattened_sources = tuple(
+        paragraph for section in slices for paragraph in section.source_paragraphs
+    )
+    flattened_targets = tuple(
+        target for section in slices for target in section.target_paragraphs
+    )
+    if flattened_sources != tuple(source_paragraphs) or flattened_targets != tuple(target_paragraphs):
+        raise ValueError("Section slices must partition source and target paragraphs in order")
+    return slices
+
+
+def _chapter_source_seq(local_seq: int, source_count: int, source_offset: int) -> int:
+    if source_count <= 0:
+        return source_offset + 1
+    return source_offset + min(max(local_seq, 1), source_count)
+
+
+def merge_section_alignments(
+    section_results: Sequence[tuple[AlignmentOut, int, int]],
+) -> AlignmentOut:
+    violations: list[str] = []
+    offending: set[int] = set()
+    rows: list[AlignmentRow] = []
+    missing_quotes: list[str] = []
+    source_offset = 0
+    target_offset = 0
+    for section_index, (alignment, source_count, target_count) in enumerate(
+        section_results, 1,
+    ):
+        for row in alignment.alignments:
+            source_ok = 1 <= row.source_seq <= source_count
+            chapter_source = _chapter_source_seq(
+                row.source_seq, source_count, source_offset,
+            )
+            if not source_ok:
+                violations.append(
+                    f"Section {section_index}: source_seq {row.source_seq} is outside "
+                    f"1..{source_count}"
+                )
+                offending.add(chapter_source)
+            bad_targets = [
+                target for target in row.target_seqs
+                if not 1 <= target <= target_count
+            ]
+            if bad_targets:
+                violations.append(
+                    f"Section {section_index}: source {row.source_seq} has targets "
+                    f"{bad_targets} outside 1..{target_count}"
+                )
+                offending.add(chapter_source)
+            if source_ok and not bad_targets:
+                rows.append(AlignmentRow(
+                    source_seq=row.source_seq + source_offset,
+                    target_seqs=[target + target_offset for target in row.target_seqs],
+                ))
+        missing_quotes.extend(alignment.missing_source_quotes)
+        source_offset += source_count
+        target_offset += target_count
+    if violations:
+        raise AlignmentInvariantError(violations, sorted(offending))
+    return AlignmentOut(alignments=rows, missing_source_quotes=missing_quotes)
+
+
+def _request_alignment(
+    *, client: OmpClient, model_selector: str, prompt_path: Path, payload: str, stage: str,
+) -> AlignmentOut:
+    result = client.call_structured(
+        model_selector=model_selector, system_prompt_path=prompt_path,
+        user_prompt=payload, schema_model=AlignmentOut, stage=stage,
+    )
+    return result.data
+
+
 def align_chapter(
     *, client: OmpClient, model_selector: str, source_paragraphs: Sequence[SourceParagraph],
     target_paragraphs: Sequence[str], stage: str = "align",
+    section_slices: Sequence[
+        SectionAlignmentSlice | tuple[Sequence[SourceParagraph], Sequence[str]]
+    ] | None = None,
+    input_budget: int = CHEAP_MODEL_INPUT_BUDGET_TOKENS,
+    on_overflow_fallback: Callable[[OverflowFallbackResult[AlignmentOut]], None] | None = None,
 ) -> AlignmentOut:
     payload = build_alignment_user_payload(source_paragraphs, target_paragraphs)
+    slices = _normalize_section_slices(section_slices, source_paragraphs, target_paragraphs)
     with as_file(get_package_resource("prompts", "align.md")) as prompt_path:
-        result = client.call_structured(
-            model_selector=model_selector, system_prompt_path=prompt_path,
-            user_prompt=payload, schema_model=AlignmentOut, stage=stage,
+        def run_chapter() -> AlignmentOut:
+            return _request_alignment(
+                client=client, model_selector=model_selector, prompt_path=prompt_path,
+                payload=payload, stage=stage,
+            )
+
+        def run_section(section: SectionAlignmentSlice) -> AlignmentOut:
+            section_payload = build_alignment_user_payload(
+                section.source_paragraphs, section.target_paragraphs,
+            )
+            return _request_alignment(
+                client=client, model_selector=model_selector, prompt_path=prompt_path,
+                payload=section_payload, stage=stage,
+            )
+
+        def merge(results: Sequence[AlignmentOut]) -> AlignmentOut:
+            return merge_section_alignments([
+                (result, len(section.source_paragraphs), len(section.target_paragraphs))
+                for result, section in zip(results, slices, strict=True)
+            ])
+
+        fallback = run_with_section_overflow_fallback(
+            chapter_payload_text=payload, run_chapter=run_chapter, sections=slices,
+            run_section=run_section, merge=merge, input_budget=input_budget,
         )
-    return validate_alignment(result.data, source_paragraphs, target_paragraphs)
+    if fallback.used_fallback and on_overflow_fallback is not None:
+        on_overflow_fallback(fallback)
+    return validate_alignment(fallback.data, source_paragraphs, target_paragraphs)
