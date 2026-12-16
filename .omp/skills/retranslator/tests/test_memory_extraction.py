@@ -714,7 +714,11 @@ def test_prompt_xml_orders_all_lanes_end_to_end(tmp_path):
 
 
 def test_out_of_order_backfill_withholds_future_identity_and_stops_lanes(tmp_path):
-    chapter_map = {78: ("Earlier chapter.",), 79: ("Pending chapter.",), 80: ("The Witch walked into the hall.",)}
+    chapter_map = {
+        78: ("Earlier chapter.",),
+        79: ("Pending chapter.",),
+        80: ("The Witch walked into the hall.",),
+    }
     for chapter_num in range(101, 151):
         chapter_map[chapter_num] = (f"Future chapter {chapter_num}.",)
     paths = create_workspace(tmp_path, chapter_map)
@@ -813,13 +817,9 @@ def test_out_of_order_backfill_withholds_future_identity_and_stops_lanes(tmp_pat
     assert "Morgana" not in ElementTree.tostring(draft_root, encoding="unicode")
 
     memory_root = worker.memory_payloads[0]
-    term_sources = [
-        node.text for node in memory_root.findall("./existing_glossary/term/source")
-    ]
+    term_sources = [node.text for node in memory_root.findall("./existing_glossary/term/source")]
     assert "Morgana" not in term_sources
-    alias_sources = [
-        node.text for node in memory_root.findall("./existing_glossary/alias/source")
-    ]
+    alias_sources = [node.text for node in memory_root.findall("./existing_glossary/alias/source")]
     assert "The Witch" in alias_sources
 
 
@@ -1005,8 +1005,9 @@ def test_recommit_replaces_chapter_rows_preserves_referenced_entity_and_prunes_o
     run_chapter(paths, 1, RecordingWorker(memory_data=[revised_memory]))
 
     glossary_rows = query_rows(
-        paths, "SELECT source, target, notes, occurrences, first_seen_chapter, "
-        "last_seen_chapter FROM glossary ORDER BY source"
+        paths,
+        "SELECT source, target, notes, occurrences, first_seen_chapter, "
+        "last_seen_chapter FROM glossary ORDER BY source",
     )
     assert [(row["source"], row["target"]) for row in glossary_rows] == [
         ("Alice", "Алиса"),
@@ -1114,10 +1115,7 @@ def test_memory_failure_halts_at_memory_with_zero_partial_state(tmp_path):
     assert tuple(chapter) == (None, None, "pending")
     assert not paths.output_txt_path("ru").exists()
     records = runner_log_records(paths)
-    assert any(
-        record["stage"] == "memory" and record["outcome"] == "halted"
-        for record in records
-    )
+    assert any(record["stage"] == "memory" and record["outcome"] == "halted" for record in records)
 
 
 def test_translate_chapter_memory_budget_fallback_logs_and_merges_sections(tmp_path):

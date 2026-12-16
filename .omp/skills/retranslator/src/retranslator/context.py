@@ -11,7 +11,14 @@ from retranslator.constants import (
     LANE_SUMMARY_L0_MAX_TOKENS,
 )
 from retranslator.export import GlossaryRow, normalize_source_key
-from retranslator.glossary import match_terms_in_text
+from retranslator.glossary import (
+    AliasRecord,
+    GlossaryRecord,
+    clean_optional_text,
+    load_alias_records,
+    load_glossary_records,
+    match_terms_in_text,
+)
 from retranslator.sectioning import estimate_tokens
 
 _GLOSSARY_PRIORITY_RANK = {"override": 0, "matched": 1, "alias": 2, "recent": 3}
@@ -80,36 +87,6 @@ class ChapterContext:
     previous_translation_paragraphs: tuple[str, ...]
 
 
-@dataclass(frozen=True, slots=True)
-class _GlossaryRecord:
-    entity_id: int
-    entity_type: str
-    source: str
-    target: str
-    notes: str | None
-    gender: str | None
-    speech: str | None
-    address_rules: str | None
-    origin: str
-    origin_chapter_num: int | None
-
-
-@dataclass(frozen=True, slots=True)
-class _AliasRecord:
-    alias_id: int
-    entity_id: int | None
-    source_alias: str
-    target_alias: str
-    link_chapter_num: int | None
-
-
-def _clean_optional(value: str | None) -> str | None:
-    if value is None:
-        return None
-    stripped = value.strip()
-    return stripped or None
-
-
 def glossary_entry_token_cost(entry: GlossaryContextEntry) -> int:
     parts = [entry.source, entry.target, entry.entity_type]
     for value in (
@@ -158,6 +135,22 @@ def _apply_candidate(
     return current, remaining
 
 
+def _copy_profile_field(
+    target: GlossaryContextEntry,
+    source: GlossaryContextEntry,
+    field: Literal["gender", "speech", "address_rules"],
+) -> GlossaryContextEntry | None:
+    if field == "gender":
+        return replace(target, gender=source.gender) if source.gender is not None else None
+    if field == "speech":
+        return replace(target, speech=source.speech) if source.speech is not None else None
+    return (
+        replace(target, address_rules=source.address_rules)
+        if source.address_rules is not None
+        else None
+    )
+
+
 def _enrich_selected(
     originals: Sequence[GlossaryContextEntry],
     selected: list[GlossaryContextEntry],
@@ -165,13 +158,10 @@ def _enrich_selected(
 ) -> tuple[list[GlossaryContextEntry], int]:
     for field in _PROFILE_FIELDS:
         for index, original in enumerate(originals):
-            value: str | None = getattr(original, field)
-            if value is None:
+            candidate = _copy_profile_field(selected[index], original, field)
+            if candidate is None:
                 continue
-            candidate = replace(selected[index], **{field: value})
-            selected[index], remaining = _apply_candidate(
-                selected[index], candidate, remaining
-            )
+            selected[index], remaining = _apply_candidate(selected[index], candidate, remaining)
     for index, original in enumerate(originals):
         if original.notes is None:
             continue
@@ -180,9 +170,7 @@ def _enrich_selected(
     for index, original in enumerate(originals):
         for fact in original.facts:
             candidate = replace(selected[index], facts=(*selected[index].facts, fact))
-            selected[index], remaining = _apply_candidate(
-                selected[index], candidate, remaining
-            )
+            selected[index], remaining = _apply_candidate(selected[index], candidate, remaining)
     return selected, remaining
 
 
@@ -294,73 +282,11 @@ def _load_book_context(conn: sqlite3.Connection, *, chapter_num: int) -> BookCon
     title, author, source_lang, target_lang = row
     return BookContext(
         target_lang=(str(target_lang) if target_lang is not None else "").strip(),
-        title=_clean_optional(title),
-        author=_clean_optional(author),
-        source_lang=_clean_optional(source_lang),
+        title=clean_optional_text(title),
+        author=clean_optional_text(author),
+        source_lang=clean_optional_text(source_lang),
         chapter_num=chapter_num,
     )
-
-
-def _load_glossary_records(conn: sqlite3.Connection) -> list[_GlossaryRecord]:
-    records: list[_GlossaryRecord] = []
-    for (
-        entity_id,
-        entity_type,
-        source,
-        target,
-        notes,
-        gender,
-        speech,
-        address_rules,
-        origin,
-        origin_chapter_num,
-    ) in conn.execute(
-        "SELECT entity_id, type, source, target, notes, gender, speech, address_rules, "
-        "origin, origin_chapter_num FROM glossary ORDER BY entity_id"
-    ):
-        records.append(
-            _GlossaryRecord(
-                entity_id=int(entity_id),
-                entity_type=str(entity_type),
-                source=str(source),
-                target=str(target),
-                notes=_clean_optional(notes),
-                gender=_clean_optional(gender),
-                speech=_clean_optional(speech),
-                address_rules=_clean_optional(address_rules),
-                origin=str(origin),
-                origin_chapter_num=(
-                    int(origin_chapter_num) if origin_chapter_num is not None else None
-                ),
-            )
-        )
-    return records
-
-
-def _load_alias_records(conn: sqlite3.Connection) -> list[_AliasRecord]:
-    records: list[_AliasRecord] = []
-    for (
-        alias_id,
-        entity_id,
-        source_alias,
-        target_alias,
-        link_chapter_num,
-    ) in conn.execute(
-        "SELECT alias_id, entity_id, source_alias, target_alias, link_chapter_num "
-        "FROM glossary_aliases ORDER BY alias_id"
-    ):
-        records.append(
-            _AliasRecord(
-                alias_id=int(alias_id),
-                entity_id=int(entity_id) if entity_id is not None else None,
-                source_alias=str(source_alias),
-                target_alias=str(target_alias),
-                link_chapter_num=(
-                    int(link_chapter_num) if link_chapter_num is not None else None
-                ),
-            )
-        )
-    return records
 
 
 def _load_facts(conn: sqlite3.Connection, *, chapter_num: int) -> dict[int, tuple[str, ...]]:
@@ -374,9 +300,7 @@ def _load_facts(conn: sqlite3.Connection, *, chapter_num: int) -> dict[int, tupl
     return {entity_id: tuple(facts) for entity_id, facts in grouped.items()}
 
 
-def _load_active_entities(
-    conn: sqlite3.Connection, *, chapter_num: int
-) -> list[int]:
+def _load_active_entities(conn: sqlite3.Connection, *, chapter_num: int) -> list[int]:
     return [
         int(entity_id)
         for (entity_id,) in conn.execute(
@@ -396,22 +320,22 @@ def _build_glossary_lane(
     max_tokens: int,
 ) -> tuple[tuple[GlossaryContextEntry, ...], set[str], set[int]]:
     override_by_key: dict[str, GlossaryRow] = {}
-    for row in overrides:
-        key = normalize_source_key(row.source)
+    for override_row in overrides:
+        key = normalize_source_key(override_row.source)
         if key and key not in override_by_key:
-            override_by_key[key] = row
+            override_by_key[key] = override_row
 
-    glossary_rows = _load_glossary_records(conn)
-    glossary_by_key: dict[str, _GlossaryRecord] = {}
-    glossary_by_id: dict[int, _GlossaryRecord] = {}
-    for record in glossary_rows:
-        glossary_by_key[normalize_source_key(record.source)] = record
-        glossary_by_id[record.entity_id] = record
+    glossary_rows = load_glossary_records(conn)
+    glossary_by_key: dict[str, GlossaryRecord] = {}
+    glossary_by_id: dict[int, GlossaryRecord] = {}
+    for glossary_item in glossary_rows:
+        glossary_by_key[normalize_source_key(glossary_item.source)] = glossary_item
+        glossary_by_id[glossary_item.entity_id] = glossary_item
 
-    alias_rows = _load_alias_records(conn)
-    alias_by_key: dict[str, _AliasRecord] = {}
-    for alias in alias_rows:
-        alias_by_key[normalize_source_key(alias.source_alias)] = alias
+    alias_rows = load_alias_records(conn)
+    alias_by_key: dict[str, AliasRecord] = {}
+    for alias_item in alias_rows:
+        alias_by_key[normalize_source_key(alias_item.source_alias)] = alias_item
 
     facts_by_entity = _load_facts(conn, chapter_num=chapter_num)
     active_entities = _load_active_entities(conn, chapter_num=chapter_num)
@@ -448,7 +372,7 @@ def _build_glossary_lane(
                     target=override.target.strip(),
                     entity_type=override.entity_type,
                     priority="override",
-                    notes=_clean_optional(override.notes),
+                    notes=clean_optional_text(override.notes),
                 )
             )
             shadowed_row = glossary_by_key.get(key)
@@ -459,31 +383,29 @@ def _build_glossary_lane(
                 blocked_entity_ids.add(shadowed_alias.entity_id)
             continue
 
-        row = glossary_by_key.get(key)
-        alias = alias_by_key.get(key)
-        if alias is not None:
+        glossary_row = glossary_by_key.get(key)
+        alias_row = alias_by_key.get(key)
+        if alias_row is not None:
             canonical = (
-                glossary_by_id.get(alias.entity_id)
-                if alias.entity_id is not None
-                else None
+                glossary_by_id.get(alias_row.entity_id) if alias_row.entity_id is not None else None
             )
             revealed = (
-                alias.entity_id is not None
-                and alias.link_chapter_num is not None
-                and alias.link_chapter_num < chapter_num
+                alias_row.entity_id is not None
+                and alias_row.link_chapter_num is not None
+                and alias_row.link_chapter_num < chapter_num
                 and canonical is not None
             )
             if revealed and canonical is not None:
                 # Revealed Alias mapping links to its canonical entity even when a
                 # pre-reveal standalone glossary row exists for the same form.
                 combined_facts = facts_by_entity.get(canonical.entity_id, ())
-                if row is not None and row.entity_id != canonical.entity_id:
-                    standalone_facts = facts_by_entity.get(row.entity_id, ())
+                if glossary_row is not None and glossary_row.entity_id != canonical.entity_id:
+                    standalone_facts = facts_by_entity.get(glossary_row.entity_id, ())
                     combined_facts = tuple(dict.fromkeys((*combined_facts, *standalone_facts)))
                 alias_entries.append(
                     GlossaryContextEntry(
-                        source=alias.source_alias,
-                        target=alias.target_alias,
+                        source=alias_row.source_alias,
+                        target=alias_row.target_alias,
                         entity_type=canonical.entity_type,
                         priority="alias",
                         notes=canonical.notes,
@@ -498,80 +420,82 @@ def _build_glossary_lane(
                 eligible_entity_ids.add(canonical.entity_id)
                 emitted_entity_ids.add(canonical.entity_id)
                 blocked_entity_ids.add(canonical.entity_id)
-                if row is not None:
-                    eligible_entity_ids.add(row.entity_id)
-                    emitted_entity_ids.add(row.entity_id)
+                if glossary_row is not None:
+                    eligible_entity_ids.add(glossary_row.entity_id)
+                    emitted_entity_ids.add(glossary_row.entity_id)
                 continue
-            if row is None or not (
-                row.origin == "seed"
-                or row.origin_chapter_num is None
-                or row.origin_chapter_num < chapter_num
-                or row.entity_id in active_before
+            if glossary_row is None or not (
+                glossary_row.origin == "seed"
+                or glossary_row.origin_chapter_num is None
+                or glossary_row.origin_chapter_num < chapter_num
+                or glossary_row.entity_id in active_before
             ):
                 alias_entries.append(
                     GlossaryContextEntry(
-                        source=alias.source_alias,
-                        target=alias.target_alias,
+                        source=alias_row.source_alias,
+                        target=alias_row.target_alias,
                         entity_type="other",
                         priority="alias",
                     )
                 )
-                if alias.entity_id is not None:
-                    blocked_entity_ids.add(alias.entity_id)
+                if alias_row.entity_id is not None:
+                    blocked_entity_ids.add(alias_row.entity_id)
                 continue
             # Pre-reveal standalone glossary row introduced strictly before N keeps its own
             # standalone facts/profile while withholding the future canonical entity link.
-            if alias.entity_id is not None:
-                blocked_entity_ids.add(alias.entity_id)
+            if alias_row.entity_id is not None:
+                blocked_entity_ids.add(alias_row.entity_id)
 
-        if row is not None:
+        if glossary_row is not None:
             known_before = (
-                row.origin == "seed"
-                or row.origin_chapter_num is None
-                or row.origin_chapter_num < chapter_num
-                or row.entity_id in active_before
+                glossary_row.origin == "seed"
+                or glossary_row.origin_chapter_num is None
+                or glossary_row.origin_chapter_num < chapter_num
+                or glossary_row.entity_id in active_before
             )
             matched_entries.append(
                 GlossaryContextEntry(
-                    source=row.source,
-                    target=row.target,
-                    entity_type=row.entity_type,
+                    source=glossary_row.source,
+                    target=glossary_row.target,
+                    entity_type=glossary_row.entity_type,
                     priority="matched",
-                    notes=row.notes if known_before else None,
-                    gender=row.gender if known_before else None,
-                    speech=row.speech if known_before else None,
-                    address_rules=row.address_rules if known_before else None,
-                    facts=facts_by_entity.get(row.entity_id, ()),
+                    notes=glossary_row.notes if known_before else None,
+                    gender=glossary_row.gender if known_before else None,
+                    speech=glossary_row.speech if known_before else None,
+                    address_rules=glossary_row.address_rules if known_before else None,
+                    facts=facts_by_entity.get(glossary_row.entity_id, ()),
                 )
             )
-            eligible_entity_ids.add(row.entity_id)
-            emitted_entity_ids.add(row.entity_id)
+            eligible_entity_ids.add(glossary_row.entity_id)
+            emitted_entity_ids.add(glossary_row.entity_id)
 
     recent_entries: list[GlossaryContextEntry] = []
     for entity_id in active_entities:
         if entity_id in emitted_entity_ids or entity_id in blocked_entity_ids:
             continue
-        record = glossary_by_id.get(entity_id)
-        if record is None or record.entity_type != "character":
+        recent_record = glossary_by_id.get(entity_id)
+        if recent_record is None or recent_record.entity_type != "character":
             continue
-        key = normalize_source_key(record.source)
+        key = normalize_source_key(recent_record.source)
         if not key or key in resolved_keys:
             continue
         override = override_by_key.get(key)
         recent_entries.append(
             GlossaryContextEntry(
-                source=override.source.strip() if override is not None else record.source,
-                target=override.target.strip() if override is not None else record.target,
-                entity_type=override.entity_type if override is not None else record.entity_type,
+                source=override.source.strip() if override is not None else recent_record.source,
+                target=override.target.strip() if override is not None else recent_record.target,
+                entity_type=(
+                    override.entity_type if override is not None else recent_record.entity_type
+                ),
                 priority="recent",
                 notes=(
-                    _clean_optional(override.notes) or record.notes
+                    clean_optional_text(override.notes) or recent_record.notes
                     if override is not None
-                    else record.notes
+                    else recent_record.notes
                 ),
-                gender=record.gender,
-                speech=record.speech,
-                address_rules=record.address_rules,
+                gender=recent_record.gender,
+                speech=recent_record.speech,
+                address_rules=recent_record.address_rules,
                 facts=facts_by_entity.get(entity_id, ()),
             )
         )
@@ -639,8 +563,7 @@ def _build_dialogue_lane(
         if not speaker_matches:
             continue
         addressee_matches = normalize_source_key(str(addressee_form)) in matched_keys or (
-            addressee_entity_id is not None
-            and int(addressee_entity_id) in eligible_entity_ids
+            addressee_entity_id is not None and int(addressee_entity_id) in eligible_entity_ids
         )
         entries.append(
             DialogueContextEntry(
@@ -648,7 +571,7 @@ def _build_dialogue_lane(
                 speaker=str(speaker_form),
                 addressee=str(addressee_form),
                 register=str(register),
-                title_used=_clean_optional(title_used),
+                title_used=clean_optional_text(title_used),
                 source_excerpt=str(source_excerpt),
                 target_excerpt=str(russian_excerpt),
                 is_pair_match=addressee_matches,
@@ -680,7 +603,7 @@ def _build_history_lane(
         summary = (str(summary_l0) if summary_l0 is not None else "").strip()
         if not summary:
             break
-        heading = _clean_optional(
+        heading = clean_optional_text(
             str(translated_heading)
             if translated_heading is not None and str(translated_heading).strip()
             else (str(original_heading) if original_heading is not None else None)

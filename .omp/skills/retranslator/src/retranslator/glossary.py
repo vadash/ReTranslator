@@ -43,18 +43,21 @@ class MemoryCommitResult:
 
 
 @dataclass(slots=True)
-class _GlossaryRecord:
+class GlossaryRecord:
     entity_id: int
+    entity_type: str
     source: str
     target: str
     notes: str | None
     gender: str | None
     speech: str | None
     address_rules: str | None
+    origin: str
+    origin_chapter_num: int | None
 
 
 @dataclass(slots=True)
-class _AliasRecord:
+class AliasRecord:
     alias_id: int
     entity_id: int | None
     source_alias: str
@@ -68,11 +71,71 @@ def load_user_overlays(paths: WorkspacePaths) -> UserOverlays:
     return UserOverlays(overrides=overrides, style_text=style_text)
 
 
-def _optional_text(value: str | None) -> str | None:
+def clean_optional_text(value: str | None) -> str | None:
     if value is None:
         return None
     stripped = value.strip()
     return stripped or None
+
+
+def load_glossary_records(conn: sqlite3.Connection) -> list[GlossaryRecord]:
+    records: list[GlossaryRecord] = []
+    for (
+        entity_id,
+        entity_type,
+        source,
+        target,
+        notes,
+        gender,
+        speech,
+        address_rules,
+        origin,
+        origin_chapter_num,
+    ) in conn.execute(
+        "SELECT entity_id, type, source, target, notes, gender, speech, address_rules, "
+        "origin, origin_chapter_num FROM glossary ORDER BY entity_id"
+    ):
+        records.append(
+            GlossaryRecord(
+                entity_id=int(entity_id),
+                entity_type=str(entity_type),
+                source=str(source),
+                target=str(target),
+                notes=clean_optional_text(notes),
+                gender=clean_optional_text(gender),
+                speech=clean_optional_text(speech),
+                address_rules=clean_optional_text(address_rules),
+                origin=str(origin),
+                origin_chapter_num=(
+                    int(origin_chapter_num) if origin_chapter_num is not None else None
+                ),
+            )
+        )
+    return records
+
+
+def load_alias_records(conn: sqlite3.Connection) -> list[AliasRecord]:
+    records: list[AliasRecord] = []
+    for (
+        alias_id,
+        entity_id,
+        source_alias,
+        target_alias,
+        link_chapter_num,
+    ) in conn.execute(
+        "SELECT alias_id, entity_id, source_alias, target_alias, link_chapter_num "
+        "FROM glossary_aliases ORDER BY alias_id"
+    ):
+        records.append(
+            AliasRecord(
+                alias_id=int(alias_id),
+                entity_id=int(entity_id) if entity_id is not None else None,
+                source_alias=str(source_alias),
+                target_alias=str(target_alias),
+                link_chapter_num=(int(link_chapter_num) if link_chapter_num is not None else None),
+            )
+        )
+    return records
 
 
 def _in_cjk_ranges(code_point: int) -> bool:
@@ -144,11 +207,7 @@ def match_terms_in_text(text: str, candidates: Sequence[str]) -> list[str]:
             entries.append((len(form), form, re.escape(form)))
             continue
         for variant in _english_surface_variants(form):
-            pattern = (
-                r"(?<![A-Za-z0-9_])"
-                + _case_pattern(variant)
-                + r"(?![A-Za-z0-9_])"
-            )
+            pattern = r"(?<![A-Za-z0-9_])" + _case_pattern(variant) + r"(?![A-Za-z0-9_])"
             entries.append((len(variant), form, pattern))
     if not entries:
         return []
@@ -171,50 +230,18 @@ def match_terms_in_text(text: str, candidates: Sequence[str]) -> list[str]:
     return matched
 
 
-def _load_glossary_records(conn: sqlite3.Connection) -> dict[str, _GlossaryRecord]:
-    records: dict[str, _GlossaryRecord] = {}
-    for (
-        entity_id,
-        source,
-        target,
-        notes,
-        gender,
-        speech,
-        address_rules,
-    ) in conn.execute(
-        "SELECT entity_id, source, target, notes, gender, speech, address_rules "
-        "FROM glossary ORDER BY entity_id"
-    ):
-        records[normalize_source_key(source)] = _GlossaryRecord(
-            entity_id,
-            source,
-            target,
-            notes,
-            gender,
-            speech,
-            address_rules,
-        )
-    return records
+def _load_glossary_records(conn: sqlite3.Connection) -> dict[str, GlossaryRecord]:
+    return {normalize_source_key(record.source): record for record in load_glossary_records(conn)}
 
 
-def _load_alias_records(conn: sqlite3.Connection) -> dict[str, _AliasRecord]:
-    records: dict[str, _AliasRecord] = {}
-    for alias_id, entity_id, source_alias, target_alias, link_chapter_num in conn.execute(
-        "SELECT alias_id, entity_id, source_alias, target_alias, link_chapter_num "
-        "FROM glossary_aliases ORDER BY alias_id"
-    ):
-        records[normalize_source_key(source_alias)] = _AliasRecord(
-            alias_id,
-            entity_id,
-            source_alias,
-            target_alias,
-            link_chapter_num,
-        )
-    return records
+def _load_alias_records(conn: sqlite3.Connection) -> dict[str, AliasRecord]:
+    return {
+        normalize_source_key(record.source_alias): record for record in load_alias_records(conn)
+    }
 
 
 def _resolve_entity_id(
-    glossary_by_key: dict[str, _GlossaryRecord], source: str | None
+    glossary_by_key: dict[str, GlossaryRecord], source: str | None
 ) -> int | None:
     if source is None:
         return None
@@ -244,7 +271,7 @@ def _log_conflict(
 
 
 def _fill_missing_profile(
-    conn: sqlite3.Connection, record: _GlossaryRecord, term: MemoryTerm
+    conn: sqlite3.Connection, record: GlossaryRecord, term: MemoryTerm
 ) -> None:
     updates: list[str] = []
     values: list[str] = []
@@ -257,7 +284,7 @@ def _fill_missing_profile(
     for column, existing, proposed in fields:
         if existing is not None and existing.strip():
             continue
-        value = _optional_text(proposed)
+        value = clean_optional_text(proposed)
         if value is None:
             continue
         updates.append(f"{column} = ?")
@@ -275,7 +302,7 @@ def _apply_terms(
     chapter_num: int,
     memory: MemoryOut,
     origin: Literal["auto", "seed"],
-    glossary_by_key: dict[str, _GlossaryRecord],
+    glossary_by_key: dict[str, GlossaryRecord],
 ) -> tuple[set[int], int, int]:
     active_eids: set[int] = set()
     added = 0
@@ -301,10 +328,10 @@ def _apply_terms(
                     term.type,
                     source,
                     target,
-                    _optional_text(term.notes),
-                    _optional_text(term.gender),
-                    _optional_text(term.speech),
-                    _optional_text(term.address_rules),
+                    clean_optional_text(term.notes),
+                    clean_optional_text(term.gender),
+                    clean_optional_text(term.speech),
+                    clean_optional_text(term.address_rules),
                     chapter_num,
                     chapter_num,
                     origin,
@@ -313,14 +340,17 @@ def _apply_terms(
             )
             entity_id = cursor.lastrowid
             assert isinstance(entity_id, int)
-            record = _GlossaryRecord(
-                entity_id,
-                source,
-                target,
-                _optional_text(term.notes),
-                _optional_text(term.gender),
-                _optional_text(term.speech),
-                _optional_text(term.address_rules),
+            record = GlossaryRecord(
+                entity_id=entity_id,
+                entity_type=term.type,
+                source=source,
+                target=target,
+                notes=clean_optional_text(term.notes),
+                gender=clean_optional_text(term.gender),
+                speech=clean_optional_text(term.speech),
+                address_rules=clean_optional_text(term.address_rules),
+                origin=origin,
+                origin_chapter_num=chapter_num,
             )
             glossary_by_key[key] = record
             added += 1
@@ -375,7 +405,7 @@ def _apply_aliases(
     chapter_num: int,
     memory: MemoryOut,
     origin: Literal["auto", "seed"],
-    glossary_by_key: dict[str, _GlossaryRecord],
+    glossary_by_key: dict[str, GlossaryRecord],
 ) -> tuple[set[int], set[int], int, int, int]:
     active_eids: set[int] = set()
     touched_alias_ids: set[int] = set()
@@ -444,7 +474,9 @@ def _apply_aliases(
                         reason="alias_relink_conflict",
                     )
                     conflicts += 1
-                active_eids.add(canonical_eid)
+                active_eids.add(
+                    existing.entity_id if existing.entity_id is not None else canonical_eid
+                )
             continue
         standalone = glossary_by_key.get(key)
         if standalone is not None:
@@ -457,11 +489,7 @@ def _apply_aliases(
                     source_term=source_alias,
                     expected_target=standalone.target,
                     observed_target=target_alias,
-                    reason=(
-                        "alias_reveal_target_mismatch"
-                        if reveal
-                        else "alias_target_mismatch"
-                    ),
+                    reason=("alias_reveal_target_mismatch" if reveal else "alias_target_mismatch"),
                 )
                 conflicts += 1
             if reveal:
@@ -510,7 +538,7 @@ def _apply_aliases(
 
 
 def _dialogue_entity_id(
-    glossary_by_key: dict[str, _GlossaryRecord],
+    glossary_by_key: dict[str, GlossaryRecord],
     *,
     canonical_source: str | None,
     form: str,
@@ -526,7 +554,7 @@ def _apply_chapter_rows(
     chapter_num: int,
     memory: MemoryOut,
     origin: Literal["auto", "seed"],
-    glossary_by_key: dict[str, _GlossaryRecord],
+    glossary_by_key: dict[str, GlossaryRecord],
     active_eids: set[int],
 ) -> None:
     for source in memory.chapter_entities:
@@ -630,8 +658,7 @@ def _entity_is_referenced(conn: sqlite3.Connection, *, entity_id: int) -> bool:
 
 def _prune_glossary_orphans(conn: sqlite3.Connection, *, chapter_num: int) -> int:
     candidates = conn.execute(
-        "SELECT entity_id FROM glossary "
-        "WHERE origin = 'auto' AND origin_chapter_num = ?",
+        "SELECT entity_id FROM glossary WHERE origin = 'auto' AND origin_chapter_num = ?",
         (chapter_num,),
     ).fetchall()
     pruned = 0

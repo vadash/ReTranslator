@@ -157,12 +157,13 @@ def test_lookup_english_case_and_word_boundaries(text, form, expected):
 
 
 def test_lookup_english_multiword_longest_match_preserves_independent_short_match():
-    assert glossary.match_terms_in_text(
-        "The Iron Crown gleamed", ["Iron", "Iron Crown"]
-    ) == ["Iron Crown"]
-    assert glossary.match_terms_in_text(
-        "Iron Crown and Iron sword", ["Iron", "Iron Crown"]
-    ) == ["Iron Crown", "Iron"]
+    assert glossary.match_terms_in_text("The Iron Crown gleamed", ["Iron", "Iron Crown"]) == [
+        "Iron Crown"
+    ]
+    assert glossary.match_terms_in_text("Iron Crown and Iron sword", ["Iron", "Iron Crown"]) == [
+        "Iron Crown",
+        "Iron",
+    ]
 
 
 def test_load_style_guide_returns_empty_when_absent(tmp_path):
@@ -275,9 +276,7 @@ def test_existing_glossary_target_and_profile_are_additive_only(database):
         "SELECT entity_id, source_term, expected_target, observed_target, reason, status "
         "FROM glossary_conflicts WHERE chapter_num = 2"
     ).fetchone()
-    alice_id = conn.execute(
-        "SELECT entity_id FROM glossary WHERE source = 'Alice'"
-    ).fetchone()[0]
+    alice_id = conn.execute("SELECT entity_id FROM glossary WHERE source = 'Alice'").fetchone()[0]
     assert conflict == (alice_id, "Alice", "Алиса", "Элис", "target_mismatch", "open")
 
 
@@ -297,9 +296,7 @@ def test_memory_commit_does_not_write_override_rows_into_database(database, tmp_
         MemoryOut(terms=[MemoryTerm(source="Alice", target="Алиса")]),
     )
 
-    assert conn.execute(
-        "SELECT source, target FROM glossary"
-    ).fetchall() == [("Alice", "Алиса")]
+    assert conn.execute("SELECT source, target FROM glossary").fetchall() == [("Alice", "Алиса")]
 
 
 def test_unlinked_alias_inserts_with_null_entity_and_link(database):
@@ -346,9 +343,7 @@ def test_alias_reveal_links_null_only_and_never_overwrites_target(database):
         ),
     )
 
-    witch_id = conn.execute(
-        "SELECT entity_id FROM glossary WHERE source = 'Witch'"
-    ).fetchone()[0]
+    witch_id = conn.execute("SELECT entity_id FROM glossary WHERE source = 'Witch'").fetchone()[0]
     row = conn.execute(
         "SELECT entity_id, link_chapter_num, target_alias FROM glossary_aliases "
         "WHERE source_alias = 'The Witch'"
@@ -416,12 +411,8 @@ def test_alias_reveal_never_overwrites_existing_non_null_link(database):
         ),
     )
 
-    witch_id = conn.execute(
-        "SELECT entity_id FROM glossary WHERE source = 'Witch'"
-    ).fetchone()[0]
-    other_id = conn.execute(
-        "SELECT entity_id FROM glossary WHERE source = 'Other'"
-    ).fetchone()[0]
+    witch_id = conn.execute("SELECT entity_id FROM glossary WHERE source = 'Witch'").fetchone()[0]
+    other_id = conn.execute("SELECT entity_id FROM glossary WHERE source = 'Other'").fetchone()[0]
     row = conn.execute(
         "SELECT entity_id, link_chapter_num FROM glossary_aliases WHERE source_alias = 'The Witch'"
     ).fetchone()
@@ -433,6 +424,19 @@ def test_alias_reveal_never_overwrites_existing_non_null_link(database):
     ).fetchone()
     assert conflict == (witch_id, "alias_relink_conflict")
     assert other_id != witch_id
+    # Established owner (not rejected candidate) is credited as active in Ch. 30.
+    ch30_entities = [
+        entity_id
+        for (entity_id,) in conn.execute(
+            "SELECT entity_id FROM chapter_entities WHERE chapter_num = 30"
+        ).fetchall()
+    ]
+    assert ch30_entities == [witch_id]
+    assert conn.execute(
+        "SELECT occurrences, first_seen_chapter, last_seen_chapter "
+        "FROM glossary WHERE entity_id = ?",
+        (other_id,),
+    ).fetchone() == (1, 1, 1)
 
 
 def test_standalone_glossary_row_revealed_as_alias_stays_untouched(database):
@@ -462,15 +466,13 @@ def test_standalone_glossary_row_revealed_as_alias_stays_untouched(database):
         ),
     )
 
-    canonical_id = conn.execute(
-        "SELECT entity_id FROM glossary WHERE source = 'Witch'"
-    ).fetchone()[0]
+    canonical_id = conn.execute("SELECT entity_id FROM glossary WHERE source = 'Witch'").fetchone()[
+        0
+    ]
     standalone_id = conn.execute(
         "SELECT entity_id FROM glossary WHERE source = 'The Witch'"
     ).fetchone()[0]
-    standalone = conn.execute(
-        "SELECT target FROM glossary WHERE source = 'The Witch'"
-    ).fetchone()
+    standalone = conn.execute("SELECT target FROM glossary WHERE source = 'The Witch'").fetchone()
     assert standalone == ("Ведьма-станд",)
     alias_row = conn.execute(
         "SELECT entity_id, target_alias, link_chapter_num, origin_chapter_num "
@@ -559,18 +561,18 @@ def test_recommit_replaces_chapter_scoped_rows_and_keeps_occurrences_stable(data
 
     assert second_result.added_terms == 0
     assert second_result.conflicts_logged == 1
-    assert conn.execute(
-        "SELECT summary_l0 FROM chapters WHERE chapter_num = 5"
-    ).fetchone() == ("Second summary",)
+    assert conn.execute("SELECT summary_l0 FROM chapters WHERE chapter_num = 5").fetchone() == (
+        "Second summary",
+    )
     assert conn.execute(
         "SELECT fact_text FROM character_facts WHERE chapter_num = 5"
     ).fetchall() == [("Clever",)]
     assert conn.execute(
         "SELECT register FROM dialogue_records WHERE chapter_num = 5"
     ).fetchall() == [("vy",)]
-    assert conn.execute(
-        "SELECT COUNT(*) FROM review_queue WHERE chapter_num = 5"
-    ).fetchone() == (0,)
+    assert conn.execute("SELECT COUNT(*) FROM review_queue WHERE chapter_num = 5").fetchone() == (
+        0,
+    )
     assert conn.execute(
         "SELECT COUNT(*) FROM glossary_conflicts WHERE chapter_num = 5"
     ).fetchone() == (1,)

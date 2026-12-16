@@ -139,9 +139,7 @@ def build_draft_user_payload(
 ) -> str:
     root = ElementTree.Element("translation_request")
     book = ElementTree.SubElement(root, "book")
-    context_target = (
-        chapter_context.book.target_lang.strip() if chapter_context is not None else ""
-    )
+    context_target = chapter_context.book.target_lang.strip() if chapter_context is not None else ""
     resolved_target = context_target or target_lang.strip()
     if chapter_context is not None:
         book_context = chapter_context.book
@@ -150,9 +148,7 @@ def build_draft_user_payload(
         _add_text_element(book, "source_language", book_context.source_lang)
     ElementTree.SubElement(book, "target_language").text = resolved_target
     if chapter_context is not None and chapter_context.book.chapter_num is not None:
-        ElementTree.SubElement(book, "chapter_number").text = str(
-            chapter_context.book.chapter_num
-        )
+        ElementTree.SubElement(book, "chapter_number").text = str(chapter_context.book.chapter_num)
 
     if chapter_context is not None:
         _add_text_element(root, "style", chapter_context.style_text)
@@ -169,9 +165,7 @@ def build_draft_user_payload(
                 chapter = ElementTree.SubElement(history, "chapter", attributes)
                 chapter.text = summary.summary
         if chapter_context.earlier_dialogue:
-            dialogue = ElementTree.SubElement(
-                root, "earlier_dialogue", {"usage": "reference-only"}
-            )
+            dialogue = ElementTree.SubElement(root, "earlier_dialogue", {"usage": "reference-only"})
             for record in chapter_context.earlier_dialogue:
                 element = ElementTree.SubElement(
                     dialogue,

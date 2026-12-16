@@ -179,11 +179,19 @@ def test_out_of_order_backfill_withholds_future_alias_identity_and_dialogue(data
     assert entry.address_rules is None
     assert entry.facts == ()
 
-    for chapter_num, summary in ((75, "Chapter 75 summary."), (77, "Chapter 77."), (78, "Chapter 78."), (79, "Chapter 79.")):
+    for chapter_num, summary in (
+        (75, "Chapter 75 summary."),
+        (77, "Chapter 77."),
+        (78, "Chapter 78."),
+        (79, "Chapter 79."),
+    ):
         _commit(
             conn,
             chapter_num,
-            MemoryOut(terms=[MemoryTerm(source=f"Term{chapter_num}", target=f"Терм{chapter_num}")], summary_l0=summary),
+            MemoryOut(
+                terms=[MemoryTerm(source=f"Term{chapter_num}", target=f"Терм{chapter_num}")],
+                summary_l0=summary,
+            ),
         )
     _set_final_prose(conn, 79, ["Ночь опустилась.", "Ветер стих."])
 
@@ -237,7 +245,9 @@ def test_glossary_override_shadows_database_and_never_leaks_alias_identity(datab
         MemoryOut(
             terms=[MemoryTerm(source="Alice", target="Алиса", type="character", notes="db note")],
             aliases=[MemoryAlias(source_alias="The Witch", target_alias="Ведьма")],
-            character_facts=[MemoryCharacterFact(character_source="Alice", fact_text="Alice is brave.")],
+            character_facts=[
+                MemoryCharacterFact(character_source="Alice", fact_text="Alice is brave.")
+            ],
         ),
     )
     overrides = (GlossaryRow("Alice", "Алиса-переопределение", "character", "disk note"),)
@@ -249,7 +259,10 @@ def test_glossary_override_shadows_database_and_never_leaks_alias_identity(datab
     assert by_source["Alice"].priority == "override"
     assert by_source["Alice"].notes == "disk note"
     assert by_source["Alice"].facts == ()
-    assert len([entry for entry in context.glossary_entries if entry.source.casefold() == "alice"]) == 1
+    assert (
+        len([entry for entry in context.glossary_entries if entry.source.casefold() == "alice"])
+        == 1
+    )
     assert by_source["The Witch"].priority == "alias"
     assert by_source["The Witch"].canonical_source is None
     assert by_source["The Witch"].facts == ()
@@ -357,7 +370,9 @@ def test_previous_translation_is_protected_from_heavy_dialogue_and_history(datab
             chapter_num,
             MemoryOut(
                 terms=[
-                    MemoryTerm(source=f"Name{chapter_num}", target=f"Имя{chapter_num}", type="character")
+                    MemoryTerm(
+                        source=f"Name{chapter_num}", target=f"Имя{chapter_num}", type="character"
+                    )
                 ],
                 dialogue_records=[
                     MemoryDialogueRecord(
@@ -683,9 +698,7 @@ def test_standalone_glossary_row_revealed_as_alias_respects_reveal_cutoff(databa
                 )
             ],
             character_facts=[
-                MemoryCharacterFact(
-                    character_source="Morgana", fact_text="Born in the Old Tower"
-                )
+                MemoryCharacterFact(character_source="Morgana", fact_text="Born in the Old Tower")
             ],
         ),
     )
@@ -762,8 +775,7 @@ def glossary_entry_lists(draw):
         notes = draw(st.one_of(st.none(), st.text(alphabet="abc ", max_size=80)))
         facts_count = draw(st.integers(min_value=0, max_value=3))
         facts = tuple(
-            draw(st.text(alphabet="xyz ", min_size=1, max_size=60))
-            for _ in range(facts_count)
+            draw(st.text(alphabet="xyz ", min_size=1, max_size=60)) for _ in range(facts_count)
         )
         entries.append(
             GlossaryContextEntry(
@@ -860,9 +872,7 @@ def test_property_dialogue_lane_prioritizes_pairs_and_respects_budget(entries, m
 
 @st.composite
 def history_entry_lists(draw):
-    chapters = draw(
-        st.lists(st.integers(min_value=1, max_value=30), unique=True, max_size=8)
-    )
+    chapters = draw(st.lists(st.integers(min_value=1, max_value=30), unique=True, max_size=8))
     chapters.sort()
     entries = []
     previous = None

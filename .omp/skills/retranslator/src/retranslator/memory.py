@@ -52,19 +52,19 @@ def build_memory_user_payload(
             ElementTree.SubElement(alias, "source").text = source_alias
             ElementTree.SubElement(alias, "target").text = target_alias
     source_node = ElementTree.SubElement(root, "source_paragraphs")
-    for seq, paragraph in enumerate(source_paragraphs, 1):
+    for seq, source_paragraph in enumerate(source_paragraphs, 1):
         ElementTree.SubElement(
             source_node,
             "paragraph",
             {"seq": str(seq)},
-        ).text = paragraph.text
+        ).text = source_paragraph.text
     target_node = ElementTree.SubElement(root, "target_paragraphs")
-    for seq, paragraph in enumerate(target_paragraphs, 1):
+    for seq, target_paragraph in enumerate(target_paragraphs, 1):
         ElementTree.SubElement(
             target_node,
             "paragraph",
             {"seq": str(seq)},
-        ).text = paragraph
+        ).text = target_paragraph
 
     ElementTree.indent(root)
     return ElementTree.tostring(root, encoding="unicode")
@@ -97,48 +97,48 @@ def merge_section_memories(results: Sequence[MemoryOut]) -> MemoryOut:
 
     for result in results:
         for term in result.terms:
-            key = normalize_source_key(term.source)
-            if not key:
+            term_key = normalize_source_key(term.source)
+            if not term_key:
                 continue
-            existing_index = term_indices.get(key)
-            if existing_index is None:
-                term_indices[key] = len(merged_terms)
+            existing_term_index = term_indices.get(term_key)
+            if existing_term_index is None:
+                term_indices[term_key] = len(merged_terms)
                 merged_terms.append(term)
                 continue
-            current = merged_terms[existing_index]
-            merged_terms[existing_index] = current.model_copy(
+            current_term = merged_terms[existing_term_index]
+            merged_terms[existing_term_index] = current_term.model_copy(
                 update={
-                    "notes": _filled(current.notes, term.notes),
-                    "gender": _filled(current.gender, term.gender),
-                    "speech": _filled(current.speech, term.speech),
-                    "address_rules": _filled(current.address_rules, term.address_rules),
+                    "notes": _filled(current_term.notes, term.notes),
+                    "gender": _filled(current_term.gender, term.gender),
+                    "speech": _filled(current_term.speech, term.speech),
+                    "address_rules": _filled(current_term.address_rules, term.address_rules),
                 }
             )
         for alias in result.aliases:
-            key = normalize_source_key(alias.source_alias)
-            if not key:
+            alias_key = normalize_source_key(alias.source_alias)
+            if not alias_key:
                 continue
-            existing_index = alias_indices.get(key)
-            if existing_index is None:
-                alias_indices[key] = len(merged_aliases)
+            existing_alias_index = alias_indices.get(alias_key)
+            if existing_alias_index is None:
+                alias_indices[alias_key] = len(merged_aliases)
                 merged_aliases.append(alias)
                 continue
-            current = merged_aliases[existing_index]
-            if current.canonical_source is None and alias.canonical_source is not None:
-                merged_aliases[existing_index] = current.model_copy(
+            current_alias = merged_aliases[existing_alias_index]
+            if current_alias.canonical_source is None and alias.canonical_source is not None:
+                merged_aliases[existing_alias_index] = current_alias.model_copy(
                     update={"canonical_source": alias.canonical_source}
                 )
         for fact in result.character_facts:
-            key = (
+            fact_key = (
                 normalize_source_key(fact.character_source),
                 " ".join(fact.fact_text.split()).casefold(),
             )
-            if key in fact_keys:
+            if fact_key in fact_keys:
                 continue
-            fact_keys.add(key)
+            fact_keys.add(fact_key)
             merged_facts.append(fact)
         for record in result.dialogue_records:
-            key = (
+            dialogue_key = (
                 normalize_source_key(record.source_speaker_form),
                 normalize_source_key(record.source_addressee_form),
                 record.register,
@@ -146,15 +146,15 @@ def merge_section_memories(results: Sequence[MemoryOut]) -> MemoryOut:
                 " ".join(record.source_excerpt.split()),
                 " ".join(record.russian_excerpt.split()),
             )
-            if key in dialogue_keys:
+            if dialogue_key in dialogue_keys:
                 continue
-            dialogue_keys.add(key)
+            dialogue_keys.add(dialogue_key)
             merged_dialogue.append(record)
         for name in result.chapter_entities:
-            key = normalize_source_key(name)
-            if not key or key in entity_keys:
+            entity_key = normalize_source_key(name)
+            if not entity_key or entity_key in entity_keys:
                 continue
-            entity_keys.add(key)
+            entity_keys.add(entity_key)
             merged_entities.append(name)
         summary = result.summary_l0.strip()
         if summary and (not summaries or summaries[-1] != summary):
