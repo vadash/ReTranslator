@@ -1,0 +1,119 @@
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from importlib.resources import as_file
+from importlib.resources.abc import Traversable
+from xml.etree import ElementTree
+
+from retranslator import get_package_resource
+from retranslator.omp_client import OmpClient
+
+FROZEN_RUSSIAN_HUMANIZER: str = (
+    "Проверь про себя, как фраза звучит по-русски. Освободи её от калек и канцелярита, "
+    "если они чужды говорящему. В обычной речи «он кивнул» звучит естественнее, чем "
+    "«он произвёл кивок», а в указе «настоящим повелеваю» уместно. Сохраняй ритм и "
+    "нарочитые шероховатости. Испуганное «Я… я не знаю» не приглаживай до «Не знаю». "
+    "Следи за интонацией реплик и дистанцией между собеседниками. Не меняй имя на "
+    "«юношу» ради разнообразия и не объясняй намёк за автора."
+)
+
+
+@dataclass(frozen=True)
+class SourceParagraph:
+    seq: int
+    text: str
+    is_scene_break: bool
+
+
+@dataclass(frozen=True)
+class DraftResult:
+    translated_heading: str | None
+    paragraphs: list[str]
+    output_tokens: int | None
+    attempts: int
+
+
+class DraftFormatError(ValueError):
+    pass
+
+
+def split_unmarked_paragraphs(text: str) -> list[str]:
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return [line.strip() for line in lines if line.strip()]
+
+
+def parse_draft_output(raw_text: str, *, expect_heading: bool) -> tuple[str | None, list[str]]:
+    if re.search(r"\[C\d+_P\d+\]", raw_text):
+        raise DraftFormatError("Draft contains paragraph IDs instead of unmarked prose")
+    paragraphs = split_unmarked_paragraphs(raw_text)
+    if not paragraphs:
+        raise DraftFormatError("Draft body is empty")
+    heading = None
+    if expect_heading:
+        heading = paragraphs.pop(0)
+        if heading.startswith("<chapter_heading>") and heading.endswith("</chapter_heading>"):
+            heading = heading[len("<chapter_heading>"):-len("</chapter_heading>")].strip()
+        if not heading:
+            raise DraftFormatError("Translated heading is empty")
+        if not paragraphs:
+            raise DraftFormatError("Draft body is empty after translated heading")
+    return heading, paragraphs
+
+
+def is_russian_target(target_lang: str) -> bool:
+    language = target_lang.strip().lower()
+    return language == "ru" or language.startswith("ru-")
+
+
+def get_draft_prompt_resource(target_lang: str) -> Traversable:
+    name = "draft_ru.md" if is_russian_target(target_lang) else "draft_generic.md"
+    return get_package_resource("prompts", name)
+
+
+def build_draft_user_payload(
+    *, target_lang: str, source_paragraphs: Sequence[SourceParagraph],
+    original_heading: str | None = None, is_first_section: bool = True,
+    preceding_draft_paragraphs: Sequence[str] = (),
+    previous_translation_paragraphs: Sequence[str] = (),
+) -> str:
+    root = ElementTree.Element("translation_request")
+    ElementTree.SubElement(root, "target_language").text = target_lang.strip()
+    for name, paragraphs in (
+        ("previous_translation", previous_translation_paragraphs),
+        ("preceding_draft", preceding_draft_paragraphs),
+    ):
+        if paragraphs:
+            reference = ElementTree.SubElement(root, name, {"usage": "reference-only"})
+            for paragraph in paragraphs:
+                ElementTree.SubElement(reference, "paragraph").text = paragraph
+    source = ElementTree.SubElement(root, "source")
+    heading = (original_heading or "").strip()
+    if is_first_section and heading:
+        ElementTree.SubElement(source, "chapter_heading").text = heading
+    for paragraph in source_paragraphs:
+        ElementTree.SubElement(source, "paragraph").text = paragraph.text
+    ElementTree.indent(root)
+    return ElementTree.tostring(root, encoding="unicode")
+
+
+def draft_section(
+    *, client: OmpClient, model_selector: str, target_lang: str,
+    source_paragraphs: Sequence[SourceParagraph], original_heading: str | None = None,
+    is_first_section: bool = True, preceding_draft_paragraphs: Sequence[str] = (),
+    previous_translation_paragraphs: Sequence[str] = (), stage: str = "draft",
+) -> DraftResult:
+    payload = build_draft_user_payload(
+        target_lang=target_lang, source_paragraphs=source_paragraphs,
+        original_heading=original_heading, is_first_section=is_first_section,
+        preceding_draft_paragraphs=preceding_draft_paragraphs,
+        previous_translation_paragraphs=previous_translation_paragraphs,
+    )
+    with as_file(get_draft_prompt_resource(target_lang)) as prompt_path:
+        result = client.call_prose(
+            model_selector=model_selector, system_prompt_path=prompt_path,
+            user_prompt=payload, stage=stage,
+        )
+    heading, paragraphs = parse_draft_output(
+        result.text, expect_heading=is_first_section and bool((original_heading or "").strip()),
+    )
+    return DraftResult(heading, paragraphs, result.output_tokens, result.attempts)
