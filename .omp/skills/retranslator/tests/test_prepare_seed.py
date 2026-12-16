@@ -54,6 +54,20 @@ def test_utf16_both_byte_orders(bom, encoding):
     )
 
 
+@pytest.mark.parametrize("encoding", ["cp1251", "cp866", "koi8-r"])
+@pytest.mark.parametrize("text", [
+    "Надменный помещик Чичиков прибыл в губернский город, чтобы скупать души умерших крестьян.",
+    "Она взяла книгу, села у окна и начала читать. Никто не знал, что произойдёт дальше.",
+])
+def test_ordinary_russian_prose_keeps_its_encoding(encoding, text):
+    from retranslator.prepare import probe_encoding
+
+    result = probe_encoding(text.encode(encoding))
+    assert (result.encoding, result.text, result.charset_normalizer_used) == (
+        encoding, text, False
+    )
+
+
 def test_cp1251_wins_even_when_gb18030_strict_decode_succeeds():
     from retranslator.prepare import probe_encoding
 
@@ -135,6 +149,53 @@ def test_cleanup_removes_front_matter_and_noise_but_preserves_story():
     assert result.retained_ambiguous[0].para_seq == 5
     assert result.retained_ambiguous[0].retained is True
     assert result.chapters[0].paragraphs[-1].is_scene_break is True
+
+
+def test_title_and_author_do_not_block_synopsis_and_toc_cleanup():
+    from retranslator.prepare import clean_and_split
+
+    result = clean_and_split(
+        "远行\n作者：某某\n类型：冒险\n内容简介\n这是宣传介绍。\n目录\n"
+        "第一章 出发\n第二章 回家\n第一章 出发\n他出门了。\n第二章 回家\n他回家了。"
+    )
+    assert [(chapter.original_heading, [p.text for p in chapter.paragraphs])
+            for chapter in result.chapters] == [
+        ("第一章 出发", ["他出门了。"]), ("第二章 回家", ["他回家了。"]),
+    ]
+    assert {item.category for item in result.excluded} >= {"front_matter", "synopsis", "toc"}
+
+
+@pytest.mark.parametrize("line", [
+    "Глава семьи вошёл в комнату.", "Book 1 was my favorite.",
+])
+def test_heading_like_narration_remains_story_prose(line):
+    from retranslator.prepare import clean_and_split
+
+    chapter, = clean_and_split(f"Before.\n{line}\nAfter.").chapters
+    assert (chapter.original_heading, chapter.volume_heading,
+            [p.text for p in chapter.paragraphs]) == ("", None, ["Before.", line, "After."])
+
+
+@pytest.mark.parametrize("heading", [
+    "Chapter 1: Dawn", "Глава 1. Начало", "Глава I", "Chapter One", "Глава первая",
+    "第一章 序幕",
+])
+def test_numbered_chapter_headings_keep_their_titles(heading):
+    from retranslator.prepare import clean_and_split
+
+    chapter, = clean_and_split(f"{heading}\nThe story begins.").chapters
+    assert (chapter.original_heading, chapter.section_kind) == (heading, "chapter")
+
+
+@pytest.mark.parametrize("heading", [
+    "Book 1: Awakening", "Volume 2 — The Journey", "Part Three", "Том второй",
+    "Часть первая", "第一卷 启程",
+])
+def test_numbered_volume_headings_keep_their_titles(heading):
+    from retranslator.prepare import clean_and_split
+
+    chapter, = clean_and_split(f"{heading}\nChapter 1\nThe story begins.").chapters
+    assert (chapter.volume_heading, chapter.original_heading) == (heading, "Chapter 1")
 
 
 @pytest.mark.parametrize("synopsis,commentary,download", [

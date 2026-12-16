@@ -1,5 +1,60 @@
-# Encoding plausibility margin (provisional calibration).
+# Encoding plausibility scoring (provisional calibration).
 ENCODING_TIE_MARGIN = 1.0
+ENCODING_PLAUSIBILITY_CJK_WEIGHT = 8.0
+ENCODING_PLAUSIBILITY_RUSSIAN_WEIGHT = 2.0
+ENCODING_PLAUSIBILITY_LEXICAL_WEIGHT = 20.0
+ENCODING_PLAUSIBILITY_PAIR_WEIGHT = 6.0
+ENCODING_PLAUSIBILITY_HEADING_WEIGHT = 12.0
+ENCODING_PLAUSIBILITY_FREQUENCY_CORRELATION_WEIGHT = 6.0
+ENCODING_PLAUSIBILITY_WORD_SHAPE_WEIGHT = 6.0
+ENCODING_PLAUSIBILITY_RARE_LETTER_PENALTY = 6.0
+ENCODING_PLAUSIBILITY_BOX_DRAWING_PENALTY = 0.6
+ENCODING_PLAUSIBILITY_NON_RUSSIAN_CYRILLIC_PENALTY = 1.5
+ENCODING_PLAUSIBILITY_CONTROL_PENALTY = 2.0
+ENCODING_PLAUSIBILITY_WORD_VALID_SCORE = 1.0
+ENCODING_PLAUSIBILITY_WORD_UPPERCASE_SCORE = 0.5
+ENCODING_PLAUSIBILITY_WORD_MIXED_CASE_SCORE = -1.0
+ENCODING_PLAUSIBILITY_WORD_VOWELLESS_SCORE = -1.0
+ENCODING_PLAUSIBILITY_MIN_LETTERS_FOR_FREQUENCY = 2
+ENCODING_PLAUSIBILITY_MIN_WORD_LENGTH_FOR_VOWEL = 3
+
+# Relative Russian letter frequencies used to rank single-byte Cyrillic decodes
+# (provisional calibration).
+RUSSIAN_LETTER_FREQUENCIES = {
+    "а": 0.0801,
+    "б": 0.0159,
+    "в": 0.0454,
+    "г": 0.0170,
+    "д": 0.0298,
+    "е": 0.0845,
+    "ё": 0.0004,
+    "ж": 0.0094,
+    "з": 0.0165,
+    "и": 0.0735,
+    "й": 0.0121,
+    "к": 0.0349,
+    "л": 0.0440,
+    "м": 0.0321,
+    "н": 0.0670,
+    "о": 0.1097,
+    "п": 0.0281,
+    "р": 0.0473,
+    "с": 0.0547,
+    "т": 0.0626,
+    "у": 0.0262,
+    "ф": 0.0026,
+    "х": 0.0097,
+    "ц": 0.0048,
+    "ч": 0.0144,
+    "ш": 0.0073,
+    "щ": 0.0036,
+    "ъ": 0.0004,
+    "ы": 0.0190,
+    "ь": 0.0174,
+    "э": 0.0032,
+    "ю": 0.0064,
+    "я": 0.0201,
+}
 
 # Role working token budgets (provisional calibration).
 DEFAULT_INPUT_BUDGET_TOKENS = 16_000

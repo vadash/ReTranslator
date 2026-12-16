@@ -1,6 +1,7 @@
 import codecs
 import importlib.util
 import json
+import math
 import re
 import sys
 import unicodedata
@@ -15,7 +16,25 @@ from retranslator.constants import (
     DEFAULT_INPUT_BUDGET_TOKENS,
     DEFAULT_OUTPUT_BUDGET_TOKENS,
     EDITOR_INPUT_BUDGET_TOKENS,
+    ENCODING_PLAUSIBILITY_BOX_DRAWING_PENALTY,
+    ENCODING_PLAUSIBILITY_CJK_WEIGHT,
+    ENCODING_PLAUSIBILITY_CONTROL_PENALTY,
+    ENCODING_PLAUSIBILITY_FREQUENCY_CORRELATION_WEIGHT,
+    ENCODING_PLAUSIBILITY_HEADING_WEIGHT,
+    ENCODING_PLAUSIBILITY_LEXICAL_WEIGHT,
+    ENCODING_PLAUSIBILITY_MIN_LETTERS_FOR_FREQUENCY,
+    ENCODING_PLAUSIBILITY_MIN_WORD_LENGTH_FOR_VOWEL,
+    ENCODING_PLAUSIBILITY_NON_RUSSIAN_CYRILLIC_PENALTY,
+    ENCODING_PLAUSIBILITY_PAIR_WEIGHT,
+    ENCODING_PLAUSIBILITY_RARE_LETTER_PENALTY,
+    ENCODING_PLAUSIBILITY_RUSSIAN_WEIGHT,
+    ENCODING_PLAUSIBILITY_WORD_MIXED_CASE_SCORE,
+    ENCODING_PLAUSIBILITY_WORD_SHAPE_WEIGHT,
+    ENCODING_PLAUSIBILITY_WORD_UPPERCASE_SCORE,
+    ENCODING_PLAUSIBILITY_WORD_VALID_SCORE,
+    ENCODING_PLAUSIBILITY_WORD_VOWELLESS_SCORE,
     ENCODING_TIE_MARGIN,
+    RUSSIAN_LETTER_FREQUENCIES,
     SECTION_KINDS,
 )
 from retranslator.store import (
@@ -62,31 +81,99 @@ _RUSSIAN_PAIRS = frozenset({
     "ст", "но", "то", "на", "ен", "ов", "ни", "ра", "во", "ко", "ро", "по", "пр", "не",
     "ал", "ос", "го", "ли", "ре", "от", "ер", "ор", "та", "ан", "ла", "ел", "ол", "ет",
 })
+_RUSSIAN_VOWELS = frozenset("аеёиоуыэюя")
+_RUSSIAN_RARE_LETTERS = frozenset("ъыьэфщцчшжю")
 
 
 def _plausibility(text: str) -> float:
     if not text:
         return 0.0
     letters = [char for char in text if char.isalpha()]
-    denominator = max(1, len(letters))
-    words = re.findall(r"[а-яё]+", text.casefold())
-    russian = sum("а" <= char.casefold() <= "я" or char in "Ёё" for char in letters)
+    if not letters:
+        return 0.0
+    denominator = len(letters)
     cjk = sum(
         "\u3400" <= char <= "\u9fff" or "\U00020000" <= char <= "\U000323af"
         for char in letters
     )
-    lexical = sum(len(word) for word in words if word in _RUSSIAN_WORDS)
-    pairs = sum(
-        word[index:index + 2] in _RUSSIAN_PAIRS
-        for word in words for index in range(len(word) - 1)
+    standard_letters = [
+        char.casefold() for char in letters if char.casefold() in RUSSIAN_LETTER_FREQUENCIES
+    ]
+    other_cyrillic = sum(
+        "\u0400" <= char <= "\u04ff" and char.casefold() not in RUSSIAN_LETTER_FREQUENCIES
+        for char in letters
     )
+    words = re.findall(r"[А-Яа-яЁё]+", text)
+    lexical = 0
+    pairs = 0
+    shape_points = 0.0
+    headings = 0
+    for word in words:
+        folded = word.casefold()
+        if folded in _RUSSIAN_WORDS:
+            lexical += len(word)
+        if folded == "глава":
+            headings += 1
+        pairs += sum(
+            folded[index:index + 2] in _RUSSIAN_PAIRS
+            for index in range(len(folded) - 1)
+        )
+        if word.islower() or (
+            word[0].isupper() and (len(word) == 1 or word[1:].islower())
+        ):
+            shape_points += ENCODING_PLAUSIBILITY_WORD_VALID_SCORE
+        elif word.isupper():
+            shape_points += ENCODING_PLAUSIBILITY_WORD_UPPERCASE_SCORE
+        else:
+            shape_points += ENCODING_PLAUSIBILITY_WORD_MIXED_CASE_SCORE
+        if (len(word) >= ENCODING_PLAUSIBILITY_MIN_WORD_LENGTH_FOR_VOWEL
+                and not any(char in _RUSSIAN_VOWELS for char in folded)):
+            shape_points += ENCODING_PLAUSIBILITY_WORD_VOWELLESS_SCORE
+    shape_ratio = shape_points / len(words) if words else 0.0
+
+    correlation = 0.0
+    if len(standard_letters) >= ENCODING_PLAUSIBILITY_MIN_LETTERS_FOR_FREQUENCY:
+        counts = dict.fromkeys(RUSSIAN_LETTER_FREQUENCIES, 0)
+        for char in standard_letters:
+            counts[char] += 1
+        sample_size = len(standard_letters)
+        expected = list(RUSSIAN_LETTER_FREQUENCIES.values())
+        observed = [counts[char] / sample_size for char in RUSSIAN_LETTER_FREQUENCIES]
+        mean_expected = sum(expected) / len(expected)
+        mean_observed = sum(observed) / len(observed)
+        covariance = sum(
+            (expected_value - mean_expected) * (observed_value - mean_observed)
+            for expected_value, observed_value in zip(expected, observed)
+        )
+        variance = math.sqrt(
+            sum((value - mean_expected) ** 2 for value in expected)
+            * sum((value - mean_observed) ** 2 for value in observed)
+        )
+        if variance:
+            correlation = covariance / variance
+    rare_ratio = (
+        sum(char in _RUSSIAN_RARE_LETTERS for char in standard_letters)
+        / len(standard_letters)
+        if standard_letters
+        else 0.0
+    )
+    box_drawing = sum("\u2500" <= char <= "\u259f" for char in text)
     controls = sum(
         unicodedata.category(char) in {"Cc", "Co", "Cn"} and char not in "\n\r\t"
         for char in text
     )
     return (
-        8 * cjk / denominator + 2 * russian / denominator + 20 * lexical / denominator
-        + 6 * pairs / denominator + 12 * words.count("глава") - 2 * controls
+        ENCODING_PLAUSIBILITY_CJK_WEIGHT * cjk / denominator
+        + ENCODING_PLAUSIBILITY_RUSSIAN_WEIGHT * len(standard_letters) / denominator
+        + ENCODING_PLAUSIBILITY_LEXICAL_WEIGHT * lexical / denominator
+        + ENCODING_PLAUSIBILITY_PAIR_WEIGHT * pairs / denominator
+        + ENCODING_PLAUSIBILITY_HEADING_WEIGHT * headings
+        + ENCODING_PLAUSIBILITY_FREQUENCY_CORRELATION_WEIGHT * correlation
+        + ENCODING_PLAUSIBILITY_WORD_SHAPE_WEIGHT * shape_ratio
+        - ENCODING_PLAUSIBILITY_RARE_LETTER_PENALTY * rare_ratio
+        - ENCODING_PLAUSIBILITY_BOX_DRAWING_PENALTY * box_drawing
+        - ENCODING_PLAUSIBILITY_NON_RUSSIAN_CYRILLIC_PENALTY * other_cyrillic
+        - ENCODING_PLAUSIBILITY_CONTROL_PENALTY * controls
     )
 
 
@@ -232,13 +319,38 @@ def normalize_unicode_text(text: str) -> str:
     ))
 
 
+_SPELLED_NUMBER = (
+    r"(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|"
+    r"thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|"
+    r"first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|"
+    r"один|одна|одно|одни|два|две|три|четыре|пять|шесть|семь|восемь|"
+    r"девять|десять|одиннадцать|двенадцать|тринадцать|четырнадцать|"
+    r"пятнадцать|шестнадцать|семнадцать|восемнадцать|девятнадцать|"
+    r"двадцать|тридцать|сорок|пятьдесят|шестьдесят|семьдесят|восемьдесят|"
+    r"девяносто|сто|двести|триста|четыреста|пятьсот|тысяча|"
+    r"перв(?:ый|ая|ое|ые)|втор(?:ой|ая|ое|ые)|трет(?:ий|ья|ье|ьи)|"
+    r"четв[её]рт(?:ый|ая|ое|ые)|пят(?:ый|ая|ое|ые)|шест(?:ой|ая|ое|ые)|"
+    r"седьм(?:ой|ая|ое|ые)|восьм(?:ой|ая|ое|ые)|девят(?:ый|ая|ое|ые)|"
+    r"десят(?:ый|ая|ое|ые)|одиннадцат(?:ый|ая|ое|ые)|"
+    r"двенадцат(?:ый|ая|ое|ые)|тринадцат(?:ый|ая|ое|ые)|"
+    r"четырнадцат(?:ый|ая|ое|ые)|пятнадцат(?:ый|ая|ое|ые)|"
+    r"шестнадцат(?:ый|ая|ое|ые)|семнадцат(?:ый|ая|ое|ые)|"
+    r"восемнадцат(?:ый|ая|ое|ые)|девятнадцат(?:ый|ая|ое|ые)|"
+    r"двадцат(?:ый|ая|ое|ые))"
+)
+_HEADING_SHAPE = r"(?!.*[.!?。！？]$)(?:\s*$|\s*[:：.\-–—]\s*\S.*|\s+\S.*)"
 _VOLUME = re.compile(
-    r"^(?:第[零〇一二三四五六七八九十百千万两\d]+[卷部]|"
-    r"(?:volume|book|том|книга)\s+(?:\d+|[ivxlcdm]+)\b)", re.IGNORECASE
+    rf"^(?:第[零〇一二三四五六七八九十百千万两\d]+[卷部]|"
+    rf"(?:volume|book|part|том|книга|часть)\s+"
+    rf"(?:\d+|[ivxlcdm]+\b|{_SPELLED_NUMBER}\b)){_HEADING_SHAPE}",
+    re.IGNORECASE,
 )
 _CHAPTER = re.compile(
-    r"^(?:第[零〇一二三四五六七八九十百千万两\d]+[章节回]|"
-    r"(?:chapter|глава)\s+(?:\d+|[ivxlcdm]+\b|[a-zа-яё]+\b))", re.IGNORECASE
+    rf"^(?:第[零〇一二三四五六七八九十百千万两\d]+[章节回]|"
+    rf"(?:chapter|глава)\s+(?:\d+|[ivxlcdm]+\b|{_SPELLED_NUMBER}\b))"
+    rf"{_HEADING_SHAPE}",
+    re.IGNORECASE,
 )
 _SPECIAL_SECTIONS = (
     ("prologue", re.compile(r"^(?:序章|序幕|楔子|引子|prologue\b|пролог\b)", re.IGNORECASE)),
@@ -296,12 +408,21 @@ def _toc_end(lines: list[str], start: int) -> int:
     return len(lines)
 
 
+def _require_story_prose(book: PreparedBook) -> None:
+    if not any(
+        not paragraph.is_scene_break
+        for chapter in book.chapters for paragraph in chapter.paragraphs
+    ):
+        raise ValueError("No story prose remains after preparation (empty or story-less input)")
+
+
 def clean_and_split(text: str, *, auto: bool = False) -> PreparedBook:
     lines = normalize_unicode_text(text).split("\n")
     chapters: list[PreparedChapter] = []
     excluded: list[ExcludedItem] = []
     ambiguous: list[AmbiguousPassage] = []
     paragraphs: list[PreparedParagraph] = []
+    preamble_lines: list[int] = []
     heading = ""
     volume: str | None = None
     chapter_volume: str | None = None
@@ -320,13 +441,29 @@ def clean_and_split(text: str, *, auto: bool = False) -> PreparedBook:
             " / ".join(line.strip() for line in lines[start:end] if line.strip())[:160],
         ))
 
+    def exclude_preamble() -> None:
+        if not preamble_lines:
+            return
+        run_start = run_end = preamble_lines[0]
+        for line_index in preamble_lines[1:]:
+            if line_index == run_end + 1:
+                run_end = line_index
+                continue
+            exclude("front_matter", run_start, run_end + 1)
+            run_start = run_end = line_index
+        exclude("front_matter", run_start, run_end + 1)
+        preamble_lines.clear()
+        paragraphs.clear()
+
     index = 0
     while index < len(lines):
         line = lines[index].strip()
         if not line:
             index += 1
             continue
-        if _SYNOPSIS.match(line) and not chapters and not paragraphs:
+        front_matter_allowed = not chapters and not heading and volume is None
+        if _SYNOPSIS.match(line) and front_matter_allowed:
+            exclude_preamble()
             end = index + 1
             while end < len(lines):
                 candidate = lines[end].strip()
@@ -336,13 +473,15 @@ def clean_and_split(text: str, *, auto: bool = False) -> PreparedBook:
             exclude("synopsis", index, end)
             index = end
             continue
-        if _TOC.match(line) and not chapters and not paragraphs:
+        if _TOC.match(line) and front_matter_allowed:
+            exclude_preamble()
             end = _toc_end(lines, index)
             exclude("toc", index, end)
             index = end
             continue
         if _VOLUME.match(line):
             finish_chapter()
+            preamble_lines.clear()
             volume = line
             chapter_volume = volume
             heading = ""
@@ -352,6 +491,7 @@ def clean_and_split(text: str, *, auto: bool = False) -> PreparedBook:
         next_kind = _section_kind(line)
         if next_kind:
             finish_chapter()
+            preamble_lines.clear()
             heading, chapter_volume, kind = line, volume, next_kind
             index += 1
             continue
@@ -383,13 +523,14 @@ def clean_and_split(text: str, *, auto: bool = False) -> PreparedBook:
             ambiguous.append(AmbiguousPassage(
                 len(chapters) + 1, seq, "Possible commentary or narrator aside", line[:160], True
             ))
+        if not chapters and not heading and volume is None:
+            preamble_lines.append(index)
         paragraphs.append(PreparedParagraph(seq, line, bool(_SCENE_BREAK.fullmatch(line))))
         index += 1
     finish_chapter()
-    if not any(not paragraph.is_scene_break
-               for chapter in chapters for paragraph in chapter.paragraphs):
-        raise ValueError("No story prose remains after preparation (empty or story-less input)")
-    return PreparedBook(tuple(chapters), tuple(excluded), tuple(ambiguous))
+    book = PreparedBook(tuple(chapters), tuple(excluded), tuple(ambiguous))
+    _require_story_prose(book)
+    return book
 
 
 def load_custom_prepare_module(script_path: Path) -> ModuleType:
@@ -414,7 +555,6 @@ def load_custom_prepare_module(script_path: Path) -> ModuleType:
 def _validate_prepared_book(book: PreparedBook) -> None:
     if not isinstance(book, PreparedBook):
         raise TypeError("Custom prepare() must return PreparedBook")
-    has_prose = False
     for number, chapter in enumerate(book.chapters, 1):
         if chapter.chapter_num != number or chapter.section_kind not in SECTION_KINDS:
             raise ValueError("Prepared chapters require contiguous 1-based identity and valid section_kind")
@@ -423,9 +563,7 @@ def _validate_prepared_book(book: PreparedBook) -> None:
         for seq, paragraph in enumerate(chapter.paragraphs, 1):
             if paragraph.seq != seq or not paragraph.text.strip():
                 raise ValueError("Prepared paragraphs require contiguous 1-based identity and non-empty text")
-            has_prose |= not paragraph.is_scene_break
-    if not has_prose:
-        raise ValueError("No story prose remains after preparation (empty or story-less input)")
+    _require_story_prose(book)
 
 
 def prepare_book(
