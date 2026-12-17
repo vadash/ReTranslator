@@ -666,9 +666,7 @@ class _LifecycleClient:
 
     def _with_quota[T](self, call: Callable[[], T]) -> T:
         previous_on_retry = getattr(self._inner, "on_retry", None)
-        has_hook = hasattr(self._inner, "on_retry")
-        if has_hook:
-            self._inner.on_retry = self._on_worker_retry
+        self._inner.on_retry = self._on_worker_retry
         try:
             while True:
                 try:
@@ -676,8 +674,7 @@ class _LifecycleClient:
                 except WorkerQuotaError as exc:
                     self._lifecycle.handle_quota(exc)
         finally:
-            if has_hook:
-                self._inner.on_retry = previous_on_retry
+            self._inner.on_retry = previous_on_retry
 
     def call_prose(
         self,
