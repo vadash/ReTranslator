@@ -1484,12 +1484,16 @@ def translate_chapter(
     with closing(store.open_readonly(paths.db_path)) as conn, store.read_transaction(conn):
         row = conn.execute(
             "SELECT original_heading, translation_status, needs_regen, proofread_status, "
-            "draft_prose, draft_alignment, translated_heading FROM chapters "
+            "draft_prose, draft_alignment, translated_heading, origin FROM chapters "
             "WHERE chapter_num = ?",
             (chapter_num,),
         ).fetchone()
         if row is None:
             raise ValueError(f"Chapter {chapter_num} does not exist")
+        if row[7] == "seed":
+            raise ValueError(
+                f"Chapter {chapter_num} is seeded and exempt from translation or proofreading"
+            )
         source = _load_source_paragraphs(conn, chapter_num)
         meta_row = conn.execute(
             "SELECT active_range, output_budget, editor_input_budget FROM book_meta WHERE id = 1"

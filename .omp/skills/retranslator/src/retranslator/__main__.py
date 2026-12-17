@@ -13,6 +13,7 @@ from retranslator.lifecycle import RunnerLockError
 from retranslator.prepare import prepare_book
 from retranslator.runner import pause_book, run_translation
 from retranslator.sectioning import parse_token_budget
+from retranslator.seed import seed_chapters, seed_glossary
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -121,6 +122,23 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="RANGE",
         help="Chapter or inclusive chapter range to translate (for example 5 or 101-150).",
     )
+    translate.add_argument(
+        "--seed",
+        default=None,
+        metavar="FILE",
+        help="Import existing translated chapters verbatim and bootstrap story memory.",
+    )
+    translate.add_argument(
+        "--seed-glossary",
+        default=None,
+        metavar="FILE",
+        help="Import a validated UTF-8 glossary TSV into the seed glossary layer.",
+    )
+    translate.add_argument(
+        "--auto",
+        action="store_true",
+        help="Run unattended; ambiguous seed alignment still pauses.",
+    )
 
     pause = subparsers.add_parser(
         "pause",
@@ -183,6 +201,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(prepare_summary.format_summary())
             return 0
         if args.command == "translate":
+            if args.seed_glossary is not None or args.seed is not None:
+                if args.seed_glossary is not None:
+                    glossary_result = seed_glossary(args.book, args.seed_glossary)
+                    print(glossary_result.format_summary())
+                if args.seed is not None:
+                    seed_result = seed_chapters(
+                        args.book,
+                        args.seed,
+                        cheap_model=args.cheap_model,
+                        auto=args.auto,
+                        target_lang=args.to,
+                    )
+                    print(seed_result.format_summary())
+                return 0
             run_summary = run_translation(
                 args.book,
                 translation_model=args.translation_model,

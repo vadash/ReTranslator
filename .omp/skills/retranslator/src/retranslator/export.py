@@ -149,8 +149,7 @@ class BookStatus:
                 )
             else:
                 lines.append(
-                    "Abrupt stop detected: dead runner "
-                    "(run_state=running, runner lock not held)"
+                    "Abrupt stop detected: dead runner (run_state=running, runner lock not held)"
                 )
         return "\n".join(lines)
 
@@ -184,12 +183,14 @@ def _looks_like_header(cells: list[str]) -> bool:
     return len(names) == 3 or names[3] == "notes"
 
 
-def load_glossary_overrides(overrides_path: Path) -> list[GlossaryRow]:
-    path = Path(overrides_path)
+def parse_glossary_tsv(path: Path | str, *, missing_ok: bool = False) -> list[GlossaryRow]:
+    path = Path(path)
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
-        return []
+        if missing_ok:
+            return []
+        raise
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
@@ -253,6 +254,10 @@ def load_glossary_overrides(overrides_path: Path) -> list[GlossaryRow]:
         seen[key] = (line_num, row)
         rows.append(row)
     return rows
+
+
+def load_glossary_overrides(overrides_path: Path) -> list[GlossaryRow]:
+    return parse_glossary_tsv(overrides_path, missing_ok=True)
 
 
 def load_style_guide(style_path: Path) -> str:
@@ -320,6 +325,23 @@ def _render_glossary_text(rows: Sequence[GlossaryRow]) -> str:
         for row in rows
     ]
     return "\n".join(lines) + ("\n" if lines else "")
+
+
+def export_glossary(
+    paths: store.WorkspacePaths,
+    *,
+    overrides: Sequence[GlossaryRow] | None = None,
+) -> tuple[Path, int]:
+    _connect_and_check(paths)
+    if overrides is None:
+        overrides = load_glossary_overrides(paths.overrides_path)
+    with (
+        closing(store.open_readonly(paths.db_path)) as conn,
+        store.read_transaction(conn),
+    ):
+        rows = _read_effective_glossary(conn, overrides)
+    atomic_write_text(paths.glossary_path, _render_glossary_text(rows))
+    return paths.glossary_path, len(rows)
 
 
 def _decode_prose(raw: str) -> str:
@@ -474,14 +496,13 @@ def export_book(book_path: Path | str) -> ExportResult:
             "WHERE final_prose IS NOT NULL ORDER BY chapter_num"
         ).fetchall()
         overrides = load_glossary_overrides(paths.overrides_path)
-        glossary_rows = _read_effective_glossary(conn, overrides)
 
     txt_path = paths.output_txt_path(target_lang)
     atomic_write_text(txt_path, _render_book_text(chapters))
-    atomic_write_text(paths.glossary_path, _render_glossary_text(glossary_rows))
+    glossary_path, glossary_entry_count = export_glossary(paths, overrides=overrides)
     return ExportResult(
         txt_path=txt_path,
-        glossary_path=paths.glossary_path,
+        glossary_path=glossary_path,
         chapter_count=len(chapters),
-        glossary_entry_count=len(glossary_rows),
+        glossary_entry_count=glossary_entry_count,
     )
