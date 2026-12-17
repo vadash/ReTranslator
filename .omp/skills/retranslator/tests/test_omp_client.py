@@ -1,5 +1,6 @@
 import json
 import subprocess
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -9,9 +10,11 @@ from retranslator.contracts import AlignmentOut, AlignmentRow, SchemaCache
 from retranslator.omp_client import (
     OmpClient,
     ProseResult,
+    WorkerAuthError,
     WorkerIdentityError,
     WorkerInvocationError,
     WorkerMalformedStreamError,
+    WorkerQuotaError,
     WorkerSchemaError,
     WorkerStopError,
     WorkerTransientError,
@@ -620,3 +623,238 @@ def test_structured_rejects_error_yield_superseding_valid_yield():
 def test_structured_accepts_terminal_yield_with_non_result_string_type():
     result = validate_structured(structured_stream(yielded(type="alignment")))
     assert result.data == AlignmentOut.model_validate(VALID_DATA)
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr"),
+    [
+        (0, ndjson({"type": "error", "error": {"message": "HTTP 401 Unauthorized"}}), b""),
+        (1, b"", b"HTTP 401 Unauthorized"),
+        (1, b"", b"HTTP 403 Forbidden"),
+    ],
+)
+def test_auth_failure_is_not_retried_and_persists_raw_stream(
+    tmp_path, returncode, stdout, stderr
+):
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+
+    with (
+        OmpClient(subprocess_runner=runner, logs_dir=tmp_path / "logs") as client,
+        pytest.raises(WorkerAuthError) as caught,
+    ):
+        client.call_prose(
+            model_selector=SELECTOR, system_prompt_path=prompt_file(tmp_path), user_prompt="Source"
+        )
+    assert len(calls) == 1
+    assert caught.value.log_path is not None and caught.value.log_path.is_file()
+    log = caught.value.log_path.read_bytes()
+    assert stdout in log and stderr in log
+
+
+def test_quota_failure_with_future_iso_reset_is_not_retried_and_logged(tmp_path):
+    future = (datetime.now(UTC) + timedelta(hours=2)).replace(microsecond=0)
+    stdout = ndjson(
+        {
+            "type": "error",
+            "error": {
+                "message": "HTTP 429 Too Many Requests",
+                "reset_at": future.isoformat().replace("+00:00", "Z"),
+            },
+        }
+    )
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout, b"")
+
+    with (
+        OmpClient(subprocess_runner=runner, logs_dir=tmp_path / "logs") as client,
+        pytest.raises(WorkerQuotaError) as caught,
+    ):
+        client.call_prose(
+            model_selector=SELECTOR, system_prompt_path=prompt_file(tmp_path), user_prompt="Source"
+        )
+    assert len(calls) == 1
+    reset_at = caught.value.reset_at
+    assert reset_at == future
+    assert reset_at is not None and reset_at.utcoffset() == timedelta(0)
+    assert caught.value.log_path is not None and caught.value.log_path.is_file()
+    assert stdout in caught.value.log_path.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr", "expected_seconds"),
+    [
+        (
+            0,
+            ndjson(
+                {
+                    "type": "error",
+                    "error": {
+                        "message": "rate limit exceeded",
+                        "retry_after_seconds": 120,
+                    },
+                }
+            ),
+            b"",
+            120,
+        ),
+        (
+            0,
+            ndjson(
+                {
+                    "type": "error",
+                    "error": {"message": "quota exceeded", "retryAfter": 60},
+                }
+            ),
+            b"",
+            60,
+        ),
+        (1, b"", b"HTTP 429 rate limit. Try again in 3 minutes.", 180),
+        (1, b"", b"HTTP 429 rate limit. Retry after 45s.", 45),
+    ],
+)
+def test_quota_failure_parses_relative_reset_timestamps(
+    tmp_path, returncode, stdout, stderr, expected_seconds
+):
+    before = datetime.now(UTC)
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+
+    with (
+        OmpClient(subprocess_runner=runner, logs_dir=tmp_path / "logs") as client,
+        pytest.raises(WorkerQuotaError) as caught,
+    ):
+        client.call_prose(
+            model_selector=SELECTOR, system_prompt_path=prompt_file(tmp_path), user_prompt="Source"
+        )
+    after = datetime.now(UTC)
+    assert len(calls) == 1
+    reset_at = caught.value.reset_at
+    assert reset_at is not None and reset_at.utcoffset() == timedelta(0)
+    assert before + timedelta(seconds=expected_seconds - 2) <= reset_at
+    assert reset_at <= after + timedelta(seconds=expected_seconds + 2)
+    assert caught.value.log_path is not None and caught.value.log_path.is_file()
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr"),
+    [
+        (0, ndjson({"type": "error", "error": {"message": "HTTP 429 rate limit"}}), b""),
+        (
+            0,
+            ndjson(
+                {
+                    "type": "error",
+                    "error": {
+                        "message": "quota exceeded",
+                        "reset_at": "2000-01-01T00:00:00Z",
+                    },
+                }
+            ),
+            b"",
+        ),
+        (
+            0,
+            ndjson(
+                {
+                    "type": "error",
+                    "error": {
+                        "message": "quota exceeded",
+                        "reset_at": "not-a-timestamp",
+                    },
+                }
+            ),
+            b"",
+        ),
+        (1, b"", b"HTTP 429 rate limit; retry after 0s"),
+        (1, b"", b"HTTP 429 rate limit; reset at 2000-01-01T00:00:00+00:00"),
+    ],
+)
+def test_quota_failure_with_missing_past_or_invalid_reset_has_none(
+    tmp_path, returncode, stdout, stderr
+):
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+
+    with (
+        OmpClient(subprocess_runner=runner, logs_dir=tmp_path / "logs") as client,
+        pytest.raises(WorkerQuotaError) as caught,
+    ):
+        client.call_prose(
+            model_selector=SELECTOR, system_prompt_path=prompt_file(tmp_path), user_prompt="Source"
+        )
+    assert len(calls) == 1
+    assert caught.value.reset_at is None
+    assert caught.value.log_path is not None and caught.value.log_path.is_file()
+
+
+def test_5xx_exhaustion_stops_at_five_attempts_and_persists_raw_log(tmp_path):
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(
+            argv, 1, b"partial stdout", b"HTTP 503 Service Unavailable"
+        )
+
+    with (
+        OmpClient(subprocess_runner=runner, logs_dir=tmp_path / "logs") as client,
+        pytest.raises(WorkerTransientError) as caught,
+    ):
+        client.call_prose(
+            model_selector=SELECTOR, system_prompt_path=prompt_file(tmp_path), user_prompt="Source"
+        )
+    assert len(calls) == 5
+    assert caught.value.log_path is not None and caught.value.log_path.is_file()
+    log = caught.value.log_path.read_bytes()
+    assert b"partial stdout" in log and b"HTTP 503 Service Unavailable" in log
+    assert len(list((tmp_path / "logs").glob("worker-*.log"))) == 5
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr", "error"),
+    [
+        (1, b"", b"omp: unknown flag", WorkerInvocationError),
+        (0, prose_stream(provider="wrong"), b"", WorkerIdentityError),
+        (0, ndjson({"type": "retry_fallback_start"}), b"", WorkerIdentityError),
+        (0, b"not json", b"", WorkerMalformedStreamError),
+        (
+            0,
+            ndjson({"type": "error", "error": {"message": "unauthorized"}}),
+            b"",
+            WorkerAuthError,
+        ),
+        (1, b"", b"HTTP 429 Too Many Requests", WorkerQuotaError),
+    ],
+)
+def test_immediate_halts_persist_raw_worker_streams(tmp_path, returncode, stdout, stderr, error):
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+
+    with (
+        OmpClient(subprocess_runner=runner, logs_dir=tmp_path / "logs") as client,
+        pytest.raises(error) as caught,
+    ):
+        client.call_prose(
+            model_selector=SELECTOR, system_prompt_path=prompt_file(tmp_path), user_prompt="Source"
+        )
+    assert len(calls) == 1
+    assert caught.value.log_path is not None and caught.value.log_path.is_file()
+    log = caught.value.log_path.read_bytes()
+    assert stdout in log and stderr in log
+    assert len(list((tmp_path / "logs").glob("worker-*.log"))) == 1

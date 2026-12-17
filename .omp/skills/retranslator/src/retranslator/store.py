@@ -61,6 +61,18 @@ class WorkspacePaths:
     def logs_dir(self) -> Path:
         return self.workspace_dir / "logs"
 
+    @property
+    def lock_path(self) -> Path:
+        return self.workspace_dir / "runner.lock"
+
+    @property
+    def status_path(self) -> Path:
+        return self.workspace_dir / "runner.status.json"
+
+    @property
+    def pause_request_path(self) -> Path:
+        return self.workspace_dir / "pause.request"
+
     def output_txt_path(self, target_lang: str) -> Path:
         return self.book_path.with_suffix(f".{target_lang}.txt")
 

@@ -1,9 +1,9 @@
 import json
 import re
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from importlib.resources import as_file
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -34,6 +34,23 @@ class WorkerError(RuntimeError):
 
 class WorkerInvocationError(WorkerError):
     pass
+
+
+class WorkerAuthError(WorkerError):
+    pass
+
+
+class WorkerQuotaError(WorkerError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        reset_at: datetime | None = None,
+        log_path: Path | None = None,
+        stage: str | None = None,
+    ) -> None:
+        super().__init__(message, log_path=log_path, stage=stage)
+        self.reset_at = reset_at
 
 
 class WorkerMalformedStreamError(WorkerError):
@@ -169,6 +186,163 @@ _TRANSIENT = re.compile(
     r"connection refused|fetch failed|service unavailable|bad gateway|gateway timeout)\b",
     re.IGNORECASE,
 )
+_AUTH = re.compile(
+    r"\bHTTP(?:/\d(?:\.\d)?)?\s*40[13]\b"
+    r"|\bstatus(?:\s+code)?[\s:=]*40[13]\b"
+    r"|\berror[\s:=]*40[13]\b"
+    r"|\bunauthorized\b"
+    r"|\bforbidden\b"
+    r"|\bauthentication\b"
+    r"|\binvalid[\s_-]*api[\s_-]*key\b"
+    r"|\bexpired\s+token\b"
+    r"|\blogin\s+required\b"
+    r"|\bnot\s+authenticated\b",
+    re.IGNORECASE,
+)
+_QUOTA = re.compile(
+    r"\bHTTP(?:/\d(?:\.\d)?)?\s*429\b"
+    r"|\bstatus(?:\s+code)?[\s:=]*429\b"
+    r"|\berror[\s:=]*429\b"
+    r"|\brate[\s_-]*limit(?:ed|ing)?\b"
+    r"|\bquota(?:\b|[_-])"
+    r"|\bresource[_-]exhausted\b"
+    r"|\btoo\s+many\s+requests\b"
+    r"|\busage\s+limit\b",
+    re.IGNORECASE,
+)
+_RESET_KEYS = {
+    "reset_at",
+    "resetAt",
+    "quota_reset_at",
+    "quotaResetAt",
+    "reset_time",
+    "resetTime",
+    "retry_after",
+    "retryAfter",
+    "retry_after_seconds",
+}
+_RELATIVE_RESET_KEYS = {"retry_after", "retryAfter", "retry_after_seconds"}
+_ISO_TIMESTAMP = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}"
+    r"(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})\b"
+)
+_RELATIVE_RESET_TEXT = re.compile(
+    r"\b(?:retry[\s_-]*after|try\s+again\s+in)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*"
+    r"(s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)\b",
+    re.IGNORECASE,
+)
+_DURATION_TEXT = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*(s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _unit_seconds(unit: str) -> float:
+    lowered = unit.lower()
+    if lowered.startswith("h"):
+        return 3600.0
+    if lowered.startswith("m"):
+        return 60.0
+    return 1.0
+
+
+def _parse_duration_text(value: str, *, allow_bare_seconds: bool) -> float | None:
+    match = _DURATION_TEXT.fullmatch(value)
+    if match is None:
+        return None
+    number, unit = match.groups()
+    if number is None:
+        return None
+    if unit is None:
+        return float(number) if allow_bare_seconds else None
+    return float(number) * _unit_seconds(unit)
+
+
+def _parse_iso_timestamp(value: str) -> datetime | None:
+    normalized = value.strip()
+    if normalized.endswith(("Z", "z")):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def _iter_reset_fields(payload: object) -> Iterator[tuple[str, object]]:
+    if isinstance(payload, Mapping):
+        for key, value in payload.items():
+            if isinstance(key, str) and key in _RESET_KEYS:
+                yield key, value
+        for value in payload.values():
+            yield from _iter_reset_fields(value)
+    elif isinstance(payload, (list, tuple)):
+        for item in payload:
+            yield from _iter_reset_fields(item)
+
+
+def _parse_reset_value(key: str, value: object, now: datetime) -> datetime | None:
+    relative = key in _RELATIVE_RESET_KEYS
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+        if relative:
+            if seconds <= 0:
+                return None
+            return now + timedelta(seconds=seconds)
+        try:
+            parsed = datetime.fromtimestamp(seconds, UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
+        return parsed if parsed > now else None
+    if isinstance(value, str):
+        parsed = _parse_iso_timestamp(value)
+        if parsed is not None:
+            return parsed if parsed > now else None
+        seconds = _parse_duration_text(value, allow_bare_seconds=relative)
+        if seconds is not None and seconds > 0:
+            return now + timedelta(seconds=seconds)
+    return None
+
+
+def _parse_reset_at(
+    diagnostic: str,
+    payloads: Sequence[object],
+    *,
+    now: datetime | None = None,
+) -> datetime | None:
+    reference = now if now is not None else datetime.now(UTC)
+    for payload in payloads:
+        for key, value in _iter_reset_fields(payload):
+            parsed = _parse_reset_value(key, value, reference)
+            if parsed is not None:
+                return parsed
+    for match in _ISO_TIMESTAMP.finditer(diagnostic):
+        parsed = _parse_iso_timestamp(match.group(0))
+        if parsed is not None and parsed > reference:
+            return parsed
+    for match in _RELATIVE_RESET_TEXT.finditer(diagnostic):
+        number, unit = match.groups()
+        if number is None or unit is None:
+            continue
+        seconds = float(number) * _unit_seconds(unit)
+        if seconds > 0:
+            return reference + timedelta(seconds=seconds)
+    return None
+
+
+def _auth_quota_error(diagnostic: str, payloads: Sequence[object]) -> WorkerError | None:
+    if _AUTH.search(diagnostic):
+        return WorkerAuthError("Worker authentication failed")
+    if _QUOTA.search(diagnostic):
+        return WorkerQuotaError(
+            "Worker quota or rate limit exceeded",
+            reset_at=_parse_reset_at(diagnostic, payloads),
+        )
+    return None
 
 
 def _reject_json_constant(value: str) -> None:
@@ -235,25 +409,57 @@ def _validated_stream(
         raise WorkerInvocationError("Worker stdin must be non-blank UTF-8 bytes") from exc
     if not nonblank:
         raise WorkerInvocationError("Worker stdin must be non-blank UTF-8 bytes")
-    events = _read_stream(stdout=stdout, model_selector=model_selector)
+    try:
+        events = _read_stream(stdout=stdout, model_selector=model_selector)
+    except WorkerMalformedStreamError:
+        if returncode != 0:
+            raw_diagnostic = (
+                stderr.decode("utf-8", errors="replace")
+                + "\n"
+                + stdout.decode("utf-8", errors="replace")
+            )
+            classified = _auth_quota_error(raw_diagnostic, [])
+            if classified is not None:
+                raise classified from None
+            if _TRANSIENT.search(raw_diagnostic):
+                raise WorkerTransientError(
+                    f"Worker service failed with exit code {returncode}"
+                ) from None
+        raise
     messages = [
         event["message"]
         for event in events
         if event["type"] == "message_end" and event["message"].get("role") == "assistant"
+    ]
+    error_events = [event for event in events if event["type"] in {"error", "agent_error"}]
+    error_payloads: list[object] = [
+        *(message for message in messages if message.get("stopReason") in {"error", "aborted"}),
+        *error_events,
     ]
     for message in messages:
         stop_reason = message.get("stopReason")
         if stop_reason == "length":
             raise WorkerTruncationError("Worker output reached length limit")
         if stop_reason in {"error", "aborted"}:
-            diagnostic = stdout.decode("utf-8") + "\n" + stderr.decode("utf-8", errors="replace")
+            diagnostic = (
+                stdout.decode("utf-8", errors="replace")
+                + "\n"
+                + stderr.decode("utf-8", errors="replace")
+            )
+            classified = _auth_quota_error(diagnostic, error_payloads)
+            if classified is not None:
+                raise classified
             if _TRANSIENT.search(diagnostic):
                 raise WorkerTransientError("Worker stopped after a transient service failure")
             raise WorkerStopError(f"Worker stopped with {stop_reason}")
     diagnostic = stderr.decode("utf-8", errors="replace")
-    error_events = [event for event in events if event["type"] in {"error", "agent_error"}]
     diagnostic += "\n" + "\n".join(json.dumps(event) for event in error_events)
+    if returncode != 0:
+        diagnostic += "\n" + stdout.decode("utf-8", errors="replace")
     if returncode != 0 or error_events:
+        classified = _auth_quota_error(diagnostic, error_payloads)
+        if classified is not None:
+            raise classified
         if _TRANSIENT.search(diagnostic):
             raise WorkerTransientError(f"Worker service failed with exit code {returncode}")
         # omp --output-schema exits 4 when a run ends without a valid yield result.
