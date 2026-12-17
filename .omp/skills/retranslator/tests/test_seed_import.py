@@ -1,4 +1,6 @@
 import json
+import shutil
+import sqlite3
 from contextlib import closing
 
 import pytest
@@ -405,6 +407,92 @@ def test_seed_chapters_ambiguous_alignment_pauses_even_under_auto(
     assert read_row(paths, "book_meta")["chapters_since_backup"] == 5
 
 
+def test_seed_chapters_rejects_conflicting_volume_heading_for_unique_chapter(tmp_path):
+    book = tmp_path / "volume-series.txt"
+    book.write_text("Том 1\nГлава 5. Начало\n\nЛинн начал путь.\n", encoding="utf-8")
+    paths = store.WorkspacePaths.for_book(book)
+    prepare_book(
+        book,
+        manual_encoding="utf-8",
+        translation_model=DRAFT_MODEL,
+        editor_model=EDITOR_MODEL,
+        cheap_model=CHEAP_MODEL,
+    )
+    seed_file = _write_seed(tmp_path, "Том 2\nГлава 5. Начало\n\nЛинн начал путь.\n")
+    db_before = paths.db_path.read_bytes()
+
+    with pytest.raises(SeedAlignmentError) as caught:
+        seed_chapters(book, seed_file, cheap_model=CHEAP_MODEL, auto=True)
+
+    assert any("volume" in diagnostic.casefold() for diagnostic in caught.value.diagnostics)
+    assert paths.db_path.read_bytes() == db_before
+    assert _backup_files(paths) == []
+
+
+def _install_hot_journal(paths, tmp_path, sql):
+    live_db = paths.db_path
+    live_journal = live_db.with_name(live_db.name + "-journal")
+    snapshot_db = tmp_path / "hot-book.db"
+    snapshot_journal = tmp_path / "hot-book.db-journal"
+    conn = sqlite3.connect(live_db, isolation_level=None)
+    try:
+        conn.execute("PRAGMA cache_size=1")
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(sql)
+        assert live_journal.is_file()
+        shutil.copyfile(live_db, snapshot_db)
+        shutil.copyfile(live_journal, snapshot_journal)
+    finally:
+        conn.execute("ROLLBACK")
+        conn.close()
+    paths.db_path.write_bytes(snapshot_db.read_bytes())
+    live_journal.write_bytes(snapshot_journal.read_bytes())
+    return live_journal
+
+
+def test_seed_glossary_recovers_hot_journal_before_backup(tmp_path):
+    book, paths = _prepare_book(tmp_path)
+    _execute(paths, "UPDATE book_meta SET title = 'Original Title' WHERE id = 1")
+    journal = _install_hot_journal(
+        paths,
+        tmp_path,
+        "UPDATE book_meta SET title = 'Uncommitted Title', chapters_since_backup = 99 WHERE id = 1",
+    )
+    tsv = _seed_glossary_tsv(tmp_path)
+
+    result = seed_glossary(book, tsv)
+
+    assert not journal.exists()
+    assert result.imported_count == 3
+    assert result.backup_path.is_file()
+    meta = read_row(paths, "book_meta")
+    assert meta["title"] == "Original Title"
+    assert meta["chapters_since_backup"] == 0
+
+
+def test_seed_chapters_recovers_hot_journal_before_read_and_backup(tmp_path):
+    book, paths = _prepare_book(tmp_path)
+    _execute(paths, "UPDATE book_meta SET title = 'Original Title' WHERE id = 1")
+    journal = _install_hot_journal(
+        paths,
+        tmp_path,
+        "UPDATE book_meta SET title = 'Uncommitted Title', chapters_since_backup = 99 WHERE id = 1",
+    )
+    seed_file = _write_seed(
+        tmp_path,
+        _seed_chapters_text([(SEED_HEADING_1, SEED_PARAGRAPHS_1)]),
+    )
+    worker = PipelineWorker(paths, memory_responder=_memory_responder)
+
+    with OmpClient(subprocess_runner=worker, logs_dir=paths.logs_dir) as client:
+        result = seed_chapters(book, seed_file, cheap_model=CHEAP_MODEL, client=client)
+
+    assert not journal.exists()
+    assert result.seeded_chapters == (1,)
+    assert result.backup_path.is_file()
+    assert read_row(paths, "book_meta")["title"] == "Original Title"
+
+
 def test_seed_chapters_ambiguous_alignment_cli_auto_returns_nonzero(tmp_path, capsys):
     book, paths = _prepare_book(tmp_path)
     seed_file = _write_seed(
@@ -789,8 +877,8 @@ def test_seeded_chapter_memory_obeys_strict_less_than_n_cutoff(tmp_path):
             overrides=[],
             style_text="",
         )
-        ch1_hints, _ = runner._load_memory_glossary_hints(conn, chapter_num=1)
-        ch3_hints, _ = runner._load_memory_glossary_hints(conn, chapter_num=3)
+        ch1_hints, _ = runner.load_memory_glossary_hints(conn, chapter_num=1)
+        ch3_hints, _ = runner.load_memory_glossary_hints(conn, chapter_num=3)
 
     # Book-wide --seed-glossary term (origin_chapter_num IS NULL) is known in Ch 1.
     ch1_by_source = {entry.source: entry for entry in ch1_ctx.glossary_entries}

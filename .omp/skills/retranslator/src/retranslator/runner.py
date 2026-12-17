@@ -302,7 +302,7 @@ def evaluate_char_ratio_diagnostic(
     return CharRatioDiagnostic(current_ratio, median, relative, reason)
 
 
-def _load_source_paragraphs(conn: sqlite3.Connection, chapter_num: int) -> list[SourceParagraph]:
+def load_source_paragraphs(conn: sqlite3.Connection, chapter_num: int) -> list[SourceParagraph]:
     return [
         SourceParagraph(seq, text, bool(scene))
         for seq, text, scene in conn.execute(
@@ -329,16 +329,16 @@ class _EditSection:
     attempts: int = 0
 
 
-def _default_now() -> datetime:
+def default_now() -> datetime:
     return datetime.now(UTC)
 
 
 @dataclass(frozen=True, slots=True)
-class _ChapterLogContext:
+class ChapterLogContext:
     paths: store.WorkspacePaths
     chapter_num: int | None
     active_range: str | None
-    now_fn: Callable[[], datetime] = _default_now
+    now_fn: Callable[[], datetime] = default_now
 
     def log(
         self,
@@ -376,14 +376,14 @@ class _ChapterLogContext:
             logger.warning("Could not append runner log in %s: %s", self.paths.logs_dir, exc)
 
 
-def _log_override_pause(
+def log_override_pause(
     paths: store.WorkspacePaths,
     *,
     chapter_num: int | None,
     exc: export.OverridesValidationError,
 ) -> None:
     prefix = f"chapter {chapter_num}" if chapter_num is not None else "run"
-    _ChapterLogContext(paths, chapter_num, None).log(
+    ChapterLogContext(paths, chapter_num, None).log(
         stage="overrides",
         outcome="paused",
         reason=str(exc),
@@ -413,7 +413,7 @@ def _report_sqlite_failure(
         except sqlite3.Error:
             pass
     message = f"SQLite failure at {paths.db_path} during {stage}: {exc}"
-    _ChapterLogContext(paths, chapter_num, active_range).log(
+    ChapterLogContext(paths, chapter_num, active_range).log(
         stage=stage,
         outcome="sqlite_error",
         reason=str(exc),
@@ -457,7 +457,7 @@ def _persist_halt_state(
 
 
 def _halt_chapter(
-    log_context: _ChapterLogContext,
+    log_context: ChapterLogContext,
     paths: store.WorkspacePaths,
     *,
     stage: str,
@@ -485,48 +485,54 @@ def _halt_chapter(
     )
 
 
-def _run_pre_operation_backup(
+def run_verified_backup(
     paths: store.WorkspacePaths,
-    lifecycle_obj: "_RunLifecycle",
     *,
+    log_fn: Callable[..., None],
     now_fn: Callable[[], datetime],
     verify_backup_fn: Callable[[sqlite3.Connection], None] | None,
+    operation: str = "backup",
+    on_start: Callable[[], None] | None = None,
+    chapter_num: int | None = None,
+    active_range: str | None = None,
     reset_counter: bool = True,
 ) -> store.BackupResult:
-    lifecycle_obj.transition("backup")
+    if on_start is not None:
+        on_start()
     try:
-        result = store.create_verified_backup(
+        backup = store.create_verified_backup(
             paths,
             now_fn=now_fn,
             verify_fn=verify_backup_fn,
         )
     except store.BackupError as exc:
-        lifecycle_obj.log(
+        label = "backup" if operation == "backup" else f"{operation} backup"
+        log_fn(
             stage="backup",
             outcome="halted",
             reason=str(exc),
-            message=f"backup failed: {exc}",
+            message=f"{label} failed: {exc}",
         )
         _persist_halt_state(
             paths,
             stage="backup",
             message=str(exc),
             log_path=None,
-            chapter_num=lifecycle_obj.chapter_num,
-            active_range=lifecycle_obj.active_range,
+            chapter_num=chapter_num,
+            active_range=active_range,
         )
         raise RunnerHaltError(str(exc), stage="backup") from exc
     if reset_counter:
         with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
             store.reset_backup_counter(conn)
-    lifecycle_obj.log(
+    log_fn(
         stage="backup",
         outcome="completed",
-        message=f"verified backup created: {result.backup_path}",
-        backup_path=str(result.backup_path),
-        pruned_count=len(result.pruned_paths),
+        message=f"verified backup created: {backup.backup_path}",
+        backup_path=str(backup.backup_path),
+        pruned_count=len(backup.pruned_paths),
     )
-    return result
+    return backup
 
 
 def _maybe_run_scheduled_backup(
@@ -541,9 +547,12 @@ def _maybe_run_scheduled_backup(
         row = conn.execute("SELECT chapters_since_backup FROM book_meta WHERE id = 1").fetchone()
     if row is None or int(row[0]) < backup_interval:
         return
-    _run_pre_operation_backup(
+    run_verified_backup(
         paths,
-        lifecycle_obj,
+        log_fn=lifecycle_obj.log,
+        on_start=lambda: lifecycle_obj.transition("backup"),
+        chapter_num=lifecycle_obj.chapter_num,
+        active_range=lifecycle_obj.active_range,
         now_fn=now_fn,
         verify_backup_fn=verify_backup_fn,
     )
@@ -616,7 +625,7 @@ class _RunLifecycle:
         **details: object,
     ) -> None:
         context_chapter = self.chapter_num if chapter_num is _UNSET else chapter_num
-        _ChapterLogContext(
+        ChapterLogContext(
             self.paths,
             cast(int | None, context_chapter),
             self.active_range,
@@ -845,10 +854,10 @@ def _build_run_summary(
     )
 
 
-def _publish_chapter(
+def publish_chapter(
     paths: store.WorkspacePaths,
     *,
-    log_context: _ChapterLogContext,
+    log_context: ChapterLogContext,
     target_lang: str,
     content_version: int,
 ) -> bool:
@@ -894,7 +903,7 @@ def _publish_chapter(
     return True
 
 
-def _load_memory_glossary_hints(
+def load_memory_glossary_hints(
     conn: sqlite3.Connection,
     *,
     chapter_num: int,
@@ -919,7 +928,7 @@ def _load_memory_glossary_hints(
 
 def _draft_section_with_retries(
     *,
-    log_context: _ChapterLogContext,
+    log_context: ChapterLogContext,
     client: OmpClient,
     translation_model: str,
     target_lang: str,
@@ -977,7 +986,7 @@ def _retry_alignment_failure(
     sections: Sequence[_LiveSection | _EditSection],
     exc: AlignmentInvariantError,
     *,
-    log_context: _ChapterLogContext,
+    log_context: ChapterLogContext,
     proofread: bool,
 ) -> bool:
     retry_indices = _offending_section_indices(
@@ -1069,7 +1078,7 @@ def _prompt_evidence_keys(
 @dataclass(frozen=True, slots=True)
 class _PostMemoryRepairContext:
     paths: store.WorkspacePaths
-    log_context: _ChapterLogContext
+    log_context: ChapterLogContext
     client: OmpClient
     cheap_model: str
     editor_model: str
@@ -1479,7 +1488,7 @@ def translate_chapter(
     try:
         overlays = glossary.load_user_overlays(paths)
     except export.OverridesValidationError as exc:
-        _log_override_pause(paths, chapter_num=chapter_num, exc=exc)
+        log_override_pause(paths, chapter_num=chapter_num, exc=exc)
         raise
     with closing(store.open_readonly(paths.db_path)) as conn, store.read_transaction(conn):
         row = conn.execute(
@@ -1494,7 +1503,7 @@ def translate_chapter(
             raise ValueError(
                 f"Chapter {chapter_num} is seeded and exempt from translation or proofreading"
             )
-        source = _load_source_paragraphs(conn, chapter_num)
+        source = load_source_paragraphs(conn, chapter_num)
         meta_row = conn.execute(
             "SELECT active_range, output_budget, editor_input_budget FROM book_meta WHERE id = 1"
         ).fetchone()
@@ -1535,14 +1544,12 @@ def translate_chapter(
             style_text=overlays.style_text,
         )
         prompt_term_keys, prompt_dialogue_pairs = _prompt_evidence_keys(chapter_context)
-        existing_terms, existing_aliases = _load_memory_glossary_hints(
-            conn, chapter_num=chapter_num
-        )
+        existing_terms, existing_aliases = load_memory_glossary_hints(conn, chapter_num=chapter_num)
     if output_budget <= 0:
         raise ValueError("output_budget must be greater than zero")
     if editor_input_budget <= 0:
         raise ValueError("editor_input_budget must be greater than zero")
-    log_context = _ChapterLogContext(paths, chapter_num, active_range, now_fn or _default_now)
+    log_context = ChapterLogContext(paths, chapter_num, active_range, now_fn or default_now)
     stage = "draft"
     last_status_stage = ""
 
@@ -1866,7 +1873,7 @@ def translate_chapter(
                 content_version=content_version,
             )
             notify_status("publish")
-            published = _publish_chapter(
+            published = publish_chapter(
                 paths,
                 log_context=log_context,
                 target_lang=target_lang,
@@ -2218,7 +2225,7 @@ def translate_chapter(
         content_version=content_version,
     )
     notify_status("publish")
-    published = _publish_chapter(
+    published = publish_chapter(
         paths,
         log_context=log_context,
         target_lang=target_lang,
@@ -2250,13 +2257,13 @@ def _catch_up_publication(
     if not txt_stale and not glossary_stale:
         return False
     run_lifecycle.transition("publish")
-    log_context = _ChapterLogContext(
+    log_context = ChapterLogContext(
         paths,
         run_lifecycle.chapter_num,
         run_lifecycle.active_range,
         run_lifecycle.now_fn,
     )
-    return _publish_chapter(
+    return publish_chapter(
         paths,
         log_context=log_context,
         target_lang=target_lang,
@@ -2299,7 +2306,7 @@ def _run_locked(
         try:
             glossary.load_user_overlays(paths)
         except export.OverridesValidationError as exc:
-            _log_override_pause(paths, chapter_num=None, exc=exc)
+            log_override_pause(paths, chapter_num=None, exc=exc)
             raise
         if not paths.db_path.is_file():
             if not translation_model:
@@ -2331,10 +2338,7 @@ def _run_locked(
                     else EDITOR_INPUT_BUDGET_TOKENS
                 ),
             )
-        journal_path = paths.db_path.with_name(paths.db_path.name + "-journal")
-        if journal_path.exists():
-            with closing(store.open_writer(paths.db_path)):
-                pass
+        store.recover_hot_journal(paths.db_path)
         with closing(store.open_readonly(paths.db_path)) as conn, store.read_transaction(conn):
             meta = conn.execute(
                 "SELECT translation_model, cheap_model, target_lang, no_review, "
@@ -2520,9 +2524,12 @@ def _run_locked(
             if regenerate:
                 assert chapters_range is not None
                 range_start, range_end = chapters_range
-                _run_pre_operation_backup(
+                run_verified_backup(
                     paths,
-                    lifecycle_obj,
+                    log_fn=lifecycle_obj.log,
+                    on_start=lambda: lifecycle_obj.transition("backup"),
+                    chapter_num=lifecycle_obj.chapter_num,
+                    active_range=lifecycle_obj.active_range,
                     now_fn=now_fn,
                     verify_backup_fn=verify_backup_fn,
                     reset_counter=False,
@@ -2588,7 +2595,7 @@ def _run_locked(
                             closing(store.open_readonly(paths.db_path)) as conn,
                             store.read_transaction(conn),
                         ):
-                            source = _load_source_paragraphs(conn, chapter_num)
+                            source = load_source_paragraphs(conn, chapter_num)
                         sections = sectioner(source)
                     results.append(
                         translate_chapter(
@@ -2709,7 +2716,7 @@ def run_translation(
         raise ValueError("Cannot regenerate an unprepared book; prepare it first")
     if not paths.db_path.is_file() and not translation_model:
         raise ValueError("New books require --translation-model")
-    effective_now = now_fn or _default_now
+    effective_now = now_fn or default_now
     effective_sleep = sleep_fn or time.sleep
     with lifecycle.RunnerLock(paths.lock_path, paths.status_path):
         return _run_locked(

@@ -3,7 +3,7 @@ import os
 import sqlite3
 import tempfile
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -115,6 +115,15 @@ def open_writer(db_path: Path) -> sqlite3.Connection:
         conn.close()
         raise
     return conn
+
+
+def recover_hot_journal(db_path: Path) -> bool:
+    journal_path = db_path.with_name(db_path.name + "-journal")
+    if not journal_path.exists():
+        return False
+    with closing(open_writer(db_path)):
+        pass
+    return True
 
 
 def open_readonly(db_path: Path) -> sqlite3.Connection:

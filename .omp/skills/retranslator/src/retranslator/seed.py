@@ -395,12 +395,12 @@ def parse_seed_chapters(text: str) -> list[ParsedSeedChapter]:
             line = line.lstrip("\ufeff").strip()
         if not line:
             continue
-        if prepare._VOLUME.match(line):
+        if prepare.is_volume_heading(line):
             if current_heading is not None:
                 finish_current()
             volume_heading = line
             continue
-        kind = prepare._section_kind(line)
+        kind = prepare.classify_section_heading(line)
         if kind is not None:
             if current_heading is not None:
                 finish_current()
@@ -478,7 +478,7 @@ def align_seed_chapters(
     matches: list[SeedChapterMatch] = []
     for seed_chapter, number in zip(parsed, seed_numbers, strict=True):
         heading = seed_chapter.heading.strip()
-        section_kind = seed_chapter.section_kind or prepare._section_kind(heading) or ""
+        section_kind = seed_chapter.section_kind or prepare.classify_section_heading(heading) or ""
         if number is not None:
             candidates = [ref for ref, prepared_num in prepared_entries if prepared_num == number]
             if not candidates:
@@ -510,6 +510,15 @@ def align_seed_chapters(
                     continue
                 candidates = narrowed
             target = candidates[0]
+            if seed_chapter.volume_heading is not None and not _volume_headings_match(
+                target.volume_heading, seed_chapter.volume_heading
+            ):
+                errors.append(
+                    f"seed chapter {seed_chapter.index}: volume heading "
+                    f"{seed_chapter.volume_heading!r} does not match prepared chapter "
+                    f"{target.chapter_num} volume {target.volume_heading!r} ({heading!r})"
+                )
+                continue
             if section_kind and target.section_kind and section_kind != target.section_kind:
                 errors.append(
                     f"seed chapter {seed_chapter.index}: section kind {section_kind!r} does "
@@ -639,46 +648,6 @@ def _load_prepared_chapter_refs(
     return refs, meta_row
 
 
-def _take_seed_backup(
-    paths: store.WorkspacePaths,
-    *,
-    log_context: runner._ChapterLogContext,
-    operation: str,
-    now_fn: Callable[[], datetime],
-    verify_backup_fn: Callable[[sqlite3.Connection], None] | None,
-    reset_counter: bool,
-) -> store.BackupResult:
-    try:
-        backup = store.create_verified_backup(paths, now_fn=now_fn, verify_fn=verify_backup_fn)
-    except store.BackupError as exc:
-        log_context.log(
-            stage="backup",
-            outcome="halted",
-            reason=str(exc),
-            message=f"{operation} backup failed: {exc}",
-        )
-        runner._persist_halt_state(
-            paths,
-            stage="backup",
-            message=str(exc),
-            log_path=None,
-            chapter_num=None,
-            active_range=None,
-        )
-        raise runner.RunnerHaltError(str(exc), stage="backup") from exc
-    if reset_counter:
-        with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
-            store.reset_backup_counter(conn)
-    log_context.log(
-        stage="backup",
-        outcome="completed",
-        message=f"verified backup created: {backup.backup_path}",
-        backup_path=str(backup.backup_path),
-        pruned_count=len(backup.pruned_paths),
-    )
-    return backup
-
-
 def seed_glossary(
     book_path: Path | str,
     glossary_path: Path | str,
@@ -688,8 +657,8 @@ def seed_glossary(
 ) -> SeedGlossaryResult:
     paths = store.WorkspacePaths.for_book(book_path)
     source_path = Path(glossary_path)
-    effective_now = now_fn or runner._default_now
-    log_context = runner._ChapterLogContext(paths, None, None, effective_now)
+    effective_now = now_fn or runner.default_now
+    log_context = runner.ChapterLogContext(paths, None, None, effective_now)
     with lifecycle.RunnerLock(paths.lock_path, paths.status_path):
         if not paths.db_path.is_file():
             raise FileNotFoundError(f"Prepared workspace database not found: {paths.db_path}")
@@ -706,9 +675,10 @@ def seed_glossary(
                 error_line=exc.line_num,
             )
             raise
-        backup = _take_seed_backup(
+        store.recover_hot_journal(paths.db_path)
+        backup = runner.run_verified_backup(
             paths,
-            log_context=log_context,
+            log_fn=log_context.log,
             operation="seed glossary",
             now_fn=effective_now,
             verify_backup_fn=verify_backup_fn,
@@ -775,11 +745,12 @@ def seed_chapters(
 ) -> SeedChaptersResult:
     paths = store.WorkspacePaths.for_book(book_path)
     source_path = Path(seed_path)
-    effective_now = now_fn or runner._default_now
-    log_context = runner._ChapterLogContext(paths, None, None, effective_now)
+    effective_now = now_fn or runner.default_now
+    log_context = runner.ChapterLogContext(paths, None, None, effective_now)
     with lifecycle.RunnerLock(paths.lock_path, paths.status_path):
         if not paths.db_path.is_file():
             raise FileNotFoundError(f"Prepared workspace database not found: {paths.db_path}")
+        store.recover_hot_journal(paths.db_path)
         decoded = prepare.probe_encoding(source_path.read_bytes()).text
         try:
             parsed = parse_seed_chapters(decoded)
@@ -799,7 +770,7 @@ def seed_chapters(
         try:
             glossary.load_user_overlays(paths)
         except export.OverridesValidationError as exc:
-            runner._log_override_pause(paths, chapter_num=None, exc=exc)
+            runner.log_override_pause(paths, chapter_num=None, exc=exc)
             raise
         if meta_row is None:
             raise ValueError("Book metadata row is missing; book is not prepared")
@@ -821,9 +792,9 @@ def seed_chapters(
         resolved_target_lang = (
             target_lang or (str(meta_target_lang) if meta_target_lang else None) or "ru"
         )
-        backup = _take_seed_backup(
+        backup = runner.run_verified_backup(
             paths,
-            log_context=log_context,
+            log_fn=log_context.log,
             operation="seed",
             now_fn=effective_now,
             verify_backup_fn=verify_backup_fn,
@@ -848,8 +819,8 @@ def seed_chapters(
                     closing(store.open_readonly(paths.db_path)) as conn,
                     store.read_transaction(conn),
                 ):
-                    source_paragraphs = runner._load_source_paragraphs(conn, match.chapter_num)
-                    existing_terms, existing_aliases = runner._load_memory_glossary_hints(
+                    source_paragraphs = runner.load_source_paragraphs(conn, match.chapter_num)
+                    existing_terms, existing_aliases = runner.load_memory_glossary_hints(
                         conn, chapter_num=match.chapter_num
                     )
                 extracted_memory = memory.extract_chapter_memory(
@@ -887,7 +858,7 @@ def seed_chapters(
                         "last_error_log_path = NULL WHERE id = 1"
                     )
                 seeded.append(match.chapter_num)
-                chapter_log = runner._ChapterLogContext(
+                chapter_log = runner.ChapterLogContext(
                     paths, match.chapter_num, None, effective_now
                 )
                 chapter_log.log(
@@ -904,7 +875,7 @@ def seed_chapters(
                 "SELECT content_version FROM book_meta WHERE id = 1"
             ).fetchone()
         content_version = int(version_row[0]) if version_row is not None else 0
-        published = runner._publish_chapter(
+        published = runner.publish_chapter(
             paths,
             log_context=log_context,
             target_lang=resolved_target_lang,

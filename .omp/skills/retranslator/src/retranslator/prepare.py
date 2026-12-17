@@ -511,7 +511,11 @@ def _is_front_matter_preamble(lines: list[str], preamble_lines: list[int]) -> bo
     return has_metadata
 
 
-def _section_kind(line: str) -> str | None:
+def is_volume_heading(line: str) -> bool:
+    return _VOLUME.match(line) is not None
+
+
+def classify_section_heading(line: str) -> str | None:
     if _CHAPTER.match(line):
         return "chapter"
     for kind, pattern in _SPECIAL_SECTIONS:
@@ -527,7 +531,7 @@ def _toc_end(lines: list[str], start: int) -> int:
         line = lines[index].strip()
         if not line:
             continue
-        if _section_kind(line) or _VOLUME.match(line):
+        if classify_section_heading(line) or is_volume_heading(line):
             if line in seen:
                 return index
             seen.add(line)
@@ -608,7 +612,11 @@ def clean_and_split(text: str, *, auto: bool = False) -> PreparedBook:
             end = index + 1
             while end < len(lines):
                 candidate = lines[end].strip()
-                if _section_kind(candidate) or _VOLUME.match(candidate) or _TOC.match(candidate):
+                if (
+                    classify_section_heading(candidate)
+                    or is_volume_heading(candidate)
+                    or _TOC.match(candidate)
+                ):
                     break
                 end += 1
             exclude("synopsis", index, end)
@@ -620,7 +628,7 @@ def clean_and_split(text: str, *, auto: bool = False) -> PreparedBook:
             exclude("toc", index, end)
             index = end
             continue
-        if _VOLUME.match(line):
+        if is_volume_heading(line):
             close_before_heading(front_matter_allowed)
             volume = line
             chapter_volume = volume
@@ -628,7 +636,7 @@ def clean_and_split(text: str, *, auto: bool = False) -> PreparedBook:
             kind = "logical_section"
             index += 1
             continue
-        next_kind = _section_kind(line)
+        next_kind = classify_section_heading(line)
         if next_kind:
             close_before_heading(front_matter_allowed)
             heading, chapter_volume, kind = line, volume, next_kind
@@ -639,8 +647,8 @@ def clean_and_split(text: str, *, auto: bool = False) -> PreparedBook:
             while end < len(lines) and lines[end].strip():
                 candidate = lines[end].strip()
                 if (
-                    _section_kind(candidate)
-                    or _VOLUME.match(candidate)
+                    classify_section_heading(candidate)
+                    or is_volume_heading(candidate)
                     or _SCENE_BREAK.fullmatch(candidate)
                 ):
                     break
