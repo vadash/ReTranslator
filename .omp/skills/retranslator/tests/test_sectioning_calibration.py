@@ -310,13 +310,15 @@ def test_translate_updates_book_budgets_when_supplied(tmp_path):
     with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
         conn.execute("UPDATE chapters SET origin = 'seed'")
 
-    run_translation(paths.book_path, input_budget=8_000, output_budget=4_000, client=object())
+    run_translation(
+        paths.book_path, input_budget=8_000, output_budget=4_000, client=object(), auto=True
+    )
     with closing(store.open_readonly(paths.db_path)) as conn:
         assert conn.execute(
             "SELECT input_budget, output_budget FROM book_meta WHERE id = 1"
         ).fetchone() == (8_000, 4_000)
 
-    run_translation(paths.book_path, client=object())
+    run_translation(paths.book_path, client=object(), auto=True)
     with closing(store.open_readonly(paths.db_path)) as conn:
         assert conn.execute(
             "SELECT input_budget, output_budget FROM book_meta WHERE id = 1"

@@ -219,6 +219,7 @@ def test_cli_standalone_review_revises_no_review_book_and_uses_current_overlays(
                 "--cheap-model",
                 OLD_CHEAP_MODEL,
                 "--no-review",
+                "--auto",
             ]
         )
         == 0
@@ -544,6 +545,7 @@ def test_standalone_review_failure_preserves_published_and_stored_state(
                 "--cheap-model",
                 OLD_CHEAP_MODEL,
                 "--no-review",
+                "--auto",
             ]
         )
         == 0
@@ -701,6 +703,7 @@ def test_standalone_review_memory_replacement_overlaps_without_pk_collisions_and
                 "--cheap-model",
                 OLD_CHEAP_MODEL,
                 "--no-review",
+                "--auto",
             ]
         )
         == 0
@@ -1019,6 +1022,7 @@ def test_standalone_review_without_chapters_selects_only_unreviewed_generated_an
                 "translate",
                 str(book),
                 "--no-review",
+                "--auto",
                 "--translation-model",
                 DRAFT_MODEL,
                 "--editor-model",

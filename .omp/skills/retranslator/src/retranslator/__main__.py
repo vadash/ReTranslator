@@ -3,6 +3,7 @@ import json
 import sys
 from collections.abc import Sequence
 
+from retranslator import sample
 from retranslator.constants import (
     DEFAULT_INPUT_BUDGET_TOKENS,
     DEFAULT_OUTPUT_BUDGET_TOKENS,
@@ -142,8 +143,58 @@ def build_parser() -> argparse.ArgumentParser:
     translate.add_argument(
         "--auto",
         action="store_true",
-        help="Run unattended; ambiguous seed alignment still pauses.",
+        help=(
+            "Bypass Sample approval and run unattended; ambiguous seed alignment "
+            "still pauses."
+        ),
     )
+
+    sample_parser = subparsers.add_parser(
+        "sample", help="Show, reject, or approve the disposable translation sample."
+    )
+    sample_actions = sample_parser.add_subparsers(dest="sample_action", required=True)
+    sample_approve = sample_actions.add_parser(
+        "approve", help="Approve the sample and allow production translation."
+    )
+    sample_approve.add_argument("book", help="Path to the source book TXT.")
+    sample_reject = sample_actions.add_parser(
+        "reject", help="Regenerate the saved sample chapters with current preferences."
+    )
+    sample_reject.add_argument("book", help="Path to the source book TXT.")
+    sample_reject.add_argument("--translation-model", default=None)
+    sample_reject.add_argument("--editor-model", default=None)
+    sample_reject.add_argument("--cheap-model", default=None)
+    sample_reject.add_argument("--to", default=None, metavar="LANG")
+    sample_reject_review = sample_reject.add_mutually_exclusive_group()
+    sample_reject_review.add_argument(
+        "--review", dest="no_review", action="store_false"
+    )
+    sample_reject_review.add_argument(
+        "--no-review", dest="no_review", action="store_true"
+    )
+    sample_reject.set_defaults(no_review=None)
+    sample_reject.add_argument(
+        "--input",
+        default=None,
+        metavar="TOKENS",
+        help="Input token budget override for this book.",
+    )
+    sample_reject.add_argument(
+        "--output",
+        default=None,
+        metavar="TOKENS",
+        help="Output token budget override for this book.",
+    )
+    sample_reject.add_argument(
+        "--editor-input",
+        default=None,
+        metavar="TOKENS",
+        help="Editor input token budget override for this book.",
+    )
+    sample_show = sample_actions.add_parser(
+        "show", help="Show the pending sample bundle and evaluation prompt."
+    )
+    sample_show.add_argument("book", help="Path to the source book TXT.")
 
     pause = subparsers.add_parser(
         "pause",
@@ -243,9 +294,42 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ),
                 chapters_range=args.chapters,
                 regenerate=args.regenerate,
+                auto=args.auto,
             )
             print(run_summary.format_summary())
             return 0
+        if args.command == "sample":
+            if args.sample_action == "approve":
+                approval_result = sample.approve_sample(args.book)
+                print(approval_result.format_summary())
+                return 0
+            if args.sample_action == "reject":
+                presentation = sample.reject_sample(
+                    args.book,
+                    translation_model=args.translation_model,
+                    editor_model=args.editor_model,
+                    cheap_model=args.cheap_model,
+                    target_lang=args.to,
+                    no_review=args.no_review,
+                    input_budget=(
+                        parse_token_budget(args.input) if args.input is not None else None
+                    ),
+                    output_budget=(
+                        parse_token_budget(args.output) if args.output is not None else None
+                    ),
+                    editor_input_budget=(
+                        parse_token_budget(args.editor_input)
+                        if args.editor_input is not None
+                        else None
+                    ),
+                )
+                print(presentation.format_presentation())
+                return 0
+            if args.sample_action == "show":
+                presentation = sample.show_sample(args.book)
+                print(presentation.format_presentation())
+                return 0
+            parser.error(f"Unknown sample action: {args.sample_action}")
         if args.command == "pause":
             pause_result = pause_book(args.book)
             if pause_result.mode == "sentinel":

@@ -287,7 +287,7 @@ def test_get_status_reports_all_fields_and_uses_canonical_proofreading_term(tmp_
     assert data["runner_status"] is None
     assert data["abrupt_stop_detected"] is False
     assert json.loads(json.dumps(data)) == data
-    assert len(data) == 36
+    assert len(data) == 40
 
     formatted = status.format_status()
     assert "Proofreading" in formatted

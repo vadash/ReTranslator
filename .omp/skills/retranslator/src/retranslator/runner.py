@@ -16,7 +16,7 @@ from typing import cast
 
 from pydantic import BaseModel
 
-from retranslator import context, continuity, export, glossary, lifecycle, repair, store
+from retranslator import context, continuity, export, glossary, lifecycle, repair, sample, store
 from retranslator.alignment import (
     AlignmentInvariantError,
     SectionAlignmentSlice,
@@ -115,8 +115,23 @@ class RunSummary:
     abrupt_stop_status: lifecycle.RunnerStatus | None = None
     active_range: str | None = None
     warnings: tuple[str, ...] = ()
+    awaiting_sample_approval: bool = False
+    sample_presentation: sample.SamplePresentation | None = None
 
     def format_summary(self) -> str:
+        if self.sample_presentation is not None:
+            lines = [
+                "Translated 0 production chapters; awaiting Sample approval.",
+                f"Book: {self.book_path}",
+                self.sample_presentation.format_presentation(),
+            ]
+            if self.active_range is not None:
+                lines.insert(2, f"Active range: {self.active_range}")
+            for warning in self.warnings:
+                lines.append(f"Warning: {warning}")
+            if self.run_state != "idle":
+                lines.append(f"Run state: {self.run_state}")
+            return "\n".join(lines)
         lines = [
             f"Translated {self.chapters_translated} chapters: {self.book_path}",
             f"Advisory diagnostics: {self.diagnostics_logged}",
@@ -2248,6 +2263,7 @@ def run_sample_chapters_in_db(
     chapter_nums: Sequence[int],
     *,
     worker_runner: Callable[..., subprocess.CompletedProcess[bytes]] | None = None,
+    client: OmpClient | None = None,
     now_fn: Callable[[], datetime] | None = None,
 ) -> None:
     sample_db_path = Path(sample_db_path)
@@ -2293,11 +2309,20 @@ def run_sample_chapters_in_db(
         )
 
     heartbeat("sample", chapter_nums[0] if chapter_nums else None)
-    with OmpClient(
-        logs_dir=paths.logs_dir,
-        omp_exe=shutil.which("omp") or "omp",
-        subprocess_runner=worker_runner or subprocess.run,
-    ) as client:
+    if client is not None:
+        owned_client = nullcontext(client)
+    elif worker_runner is not None:
+        owned_client = OmpClient(
+            logs_dir=paths.logs_dir,
+            omp_exe=shutil.which("omp") or "omp",
+            subprocess_runner=worker_runner,
+        )
+    else:
+        owned_client = OmpClient(
+            logs_dir=paths.logs_dir,
+            omp_exe=shutil.which("omp") or "omp",
+        )
+    with owned_client as active_client:
         for chapter_num in chapter_nums:
             log_context = ChapterLogContext(paths, chapter_num, active_range, effective_now)
             log_context.log(
@@ -2312,7 +2337,7 @@ def run_sample_chapters_in_db(
             translate_chapter(
                 execution_paths,
                 chapter_num=chapter_num,
-                client=client,
+                client=active_client,
                 translation_model=str(translation_model),
                 editor_model=str(editor_model),
                 cheap_model=str(cheap_model),
@@ -2370,6 +2395,41 @@ def _catch_up_publication(
     )
 
 
+def _persist_run_settings_without_state(
+    paths: store.WorkspacePaths,
+    *,
+    translation_model: str,
+    editor_model: str,
+    cheap_model: str,
+    target_lang: str,
+    no_review: bool,
+    input_budget: int,
+    output_budget: int,
+    editor_input_budget: int,
+    active_range: str | None,
+) -> None:
+    with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
+        conn.execute(
+            "UPDATE book_meta SET translation_model = ?, editor_model = ?, "
+            "cheap_model = ?, target_lang = ?, no_review = ?, active_range = ? "
+            "WHERE id = 1",
+            (
+                translation_model,
+                editor_model,
+                cheap_model,
+                target_lang,
+                int(no_review),
+                active_range,
+            ),
+        )
+        store.update_book_budgets(
+            conn,
+            input_budget=input_budget,
+            editor_input_budget=editor_input_budget,
+            output_budget=output_budget,
+        )
+
+
 def _run_locked(
     paths: store.WorkspacePaths,
     *,
@@ -2394,6 +2454,7 @@ def _run_locked(
     backup_interval: int = BACKUP_INTERVAL_CHAPTERS,
     verify_backup_fn: Callable[[sqlite3.Connection], None] | None = None,
     regenerate: bool = False,
+    auto: bool = False,
 ) -> RunSummary:
     lifecycle_obj: _RunLifecycle | None = None
     results: list[ChapterRunResult] = []
@@ -2443,7 +2504,8 @@ def _run_locked(
                 "SELECT translation_model, cheap_model, target_lang, no_review, "
                 "input_budget, output_budget, editor_model, editor_input_budget, "
                 "active_range, run_state, quota_reset_at, content_version, "
-                "published_version, overrides_sha256 FROM book_meta WHERE id = 1"
+                "published_version, overrides_sha256, sample_status "
+                "FROM book_meta WHERE id = 1"
             ).fetchone()
             if meta is None:
                 raise ValueError("Book metadata row is missing; book is not prepared")
@@ -2470,6 +2532,7 @@ def _run_locked(
             saved_active_range = str(meta[8]) if meta[8] is not None else None
             prior_run_state = str(meta[9] or "idle")
             prior_quota_reset = meta[10]
+            sample_status = str(meta[14] or "none")
             max_row = conn.execute("SELECT COALESCE(MAX(chapter_num), 0) FROM chapters").fetchone()
             max_chapter = int(max_row[0]) if max_row is not None else 0
             if chapters_range is not None:
@@ -2501,9 +2564,11 @@ def _run_locked(
                     )
                 ]
             effective_range_start: int | None = None
+            sample_range: tuple[int, int] | None = None
             if chapters_range is not None:
                 range_start, range_end = chapters_range
                 final_active_range = format_chapter_range(range_start, range_end)
+                sample_range = chapters_range
                 pending = [
                     chapter_num
                     for chapter_num in unfinished
@@ -2525,6 +2590,7 @@ def _run_locked(
                         pending = inside
                         final_active_range = saved_active_range
                         effective_range_start = saved_start
+                        sample_range = (saved_start, saved_end)
                     else:
                         pending = unfinished
                         final_active_range = None
@@ -2568,6 +2634,132 @@ def _run_locked(
                 reason=warning_text,
                 message=warning_text,
             )
+
+        def awaiting_sample_summary(presentation: sample.SamplePresentation) -> RunSummary:
+            return RunSummary(
+                paths.book_path,
+                0,
+                False,
+                None,
+                None,
+                0,
+                run_state="idle",
+                active_range=final_active_range,
+                warnings=tuple(warnings_list),
+                awaiting_sample_approval=True,
+                sample_presentation=presentation,
+            )
+
+        if auto:
+            with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
+                conn.execute(
+                    "UPDATE book_meta SET sample_status = 'approved', "
+                    "sample_export_complete = 0, auto_approve = 1 WHERE id = 1"
+                )
+            removed_sample_files = sample.cleanup_sample_dbs(paths)
+            lifecycle_obj.log(
+                stage="sample",
+                outcome="auto_bypass",
+                reason="--auto supplied",
+                message="--auto bypassed Sample approval and removed sample databases",
+                removed_count=len(removed_sample_files),
+            )
+        elif sample_status == "pending":
+            sample.cleanup_sample_build_db(paths)
+            _persist_run_settings_without_state(
+                paths,
+                translation_model=translation_model,
+                editor_model=editor_model,
+                cheap_model=cheap_model,
+                target_lang=target_lang,
+                no_review=no_review,
+                input_budget=input_budget,
+                output_budget=output_budget,
+                editor_input_budget=editor_input_budget,
+                active_range=final_active_range,
+            )
+            with closing(store.open_writer(paths.db_path)) as conn:
+                sample_presentation = sample.ensure_sample_export(paths, conn)
+                with store.write_transaction(conn):
+                    conn.execute(
+                        "UPDATE book_meta SET run_state = 'idle', "
+                        "quota_reset_at = NULL WHERE id = 1"
+                    )
+            lifecycle_obj.log(
+                stage="sample",
+                outcome="awaiting_approval",
+                message=(
+                    "sample chapters "
+                    f"{', '.join(str(num) for num in sample_presentation.sample_chapters)} "
+                    "pending Sample approval; presented existing sample preview"
+                ),
+                chapter_num=None,
+            )
+            lifecycle_obj._write_status("idle")
+            return awaiting_sample_summary(sample_presentation)
+        elif sample_status != "approved":
+            sample.cleanup_sample_build_db(paths)
+            _persist_run_settings_without_state(
+                paths,
+                translation_model=translation_model,
+                editor_model=editor_model,
+                cheap_model=cheap_model,
+                target_lang=target_lang,
+                no_review=no_review,
+                input_budget=input_budget,
+                output_budget=output_budget,
+                editor_input_budget=editor_input_budget,
+                active_range=final_active_range,
+            )
+            requested_chapters = (
+                None
+                if sample_range is None
+                else list(range(sample_range[0], sample_range[1] + 1))
+            )
+            with (
+                closing(store.open_readonly(paths.db_path)) as conn,
+                store.read_transaction(conn),
+            ):
+                selected_sample_chapters = sample.select_sample_chapters(
+                    conn, chapter_nums=requested_chapters
+                )
+            if selected_sample_chapters:
+
+                def run_sample_worker(
+                    workspace_paths: store.WorkspacePaths, selected: list[int]
+                ) -> None:
+                    run_sample_chapters_in_db(
+                        workspace_paths,
+                        workspace_paths.sample_build_db,
+                        selected,
+                        client=client,
+                        now_fn=now_fn,
+                    )
+
+                with closing(store.open_writer(paths.db_path)) as conn:
+                    sample_presentation = sample.generate_sample_locked(
+                        paths,
+                        conn,
+                        chapter_nums=selected_sample_chapters,
+                        run_sample_chapters_fn=run_sample_worker,
+                    )
+                    with store.write_transaction(conn):
+                        conn.execute(
+                            "UPDATE book_meta SET run_state = 'idle', "
+                            "quota_reset_at = NULL WHERE id = 1"
+                        )
+                lifecycle_obj.log(
+                    stage="sample",
+                    outcome="awaiting_approval",
+                    message=(
+                        "sample chapters "
+                        f"{', '.join(str(num) for num in selected_sample_chapters)} "
+                        "generated; awaiting Sample approval"
+                    ),
+                    chapter_num=None,
+                )
+                lifecycle_obj._write_status("idle")
+                return awaiting_sample_summary(sample_presentation)
         if prior_run_state == "running":
             abrupt_status = prior_status
             abrupt_chapter = (
@@ -2794,6 +2986,7 @@ def run_translation(
     backup_interval: int = BACKUP_INTERVAL_CHAPTERS,
     verify_backup_fn: Callable[[sqlite3.Connection], None] | None = None,
     regenerate: bool = False,
+    auto: bool = False,
 ) -> RunSummary:
     if input_budget is not None and input_budget <= 0:
         raise ValueError("input_budget must be greater than zero")
@@ -2839,4 +3032,5 @@ def run_translation(
             backup_interval=backup_interval,
             verify_backup_fn=verify_backup_fn,
             regenerate=regenerate,
+            auto=auto,
         )

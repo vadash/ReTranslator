@@ -81,7 +81,7 @@ def test_default_two_pass_pipeline_commits_tx2_and_publishes(tmp_path):
         memory_responder=lambda root: memory,
     )
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, client=client)
+        result = run_translation(paths.book_path, client=client, auto=True)
 
     chapter = read_row(paths, "chapters")
     meta = read_row(paths, "book_meta")
@@ -165,7 +165,7 @@ def test_no_review_skips_proofreading_and_commits_single_transaction(tmp_path):
     )
     worker = PipelineWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, no_review=True, client=client)
+        result = run_translation(paths.book_path, no_review=True, client=client, auto=True)
 
     chapter = read_row(paths, "chapters")
     meta = read_row(paths, "book_meta")
@@ -186,7 +186,7 @@ def test_unchanged_proofread_prose_completes_tx2_and_publishes(tmp_path):
     paths = make_paths(tmp_path, (("abcdefghij",),))
     worker = PipelineWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, client=client)
+        result = run_translation(paths.book_path, client=client, auto=True)
 
     chapter = read_row(paths, "chapters")
     assert chapter["final_prose"] == chapter["draft_prose"]
@@ -203,7 +203,7 @@ def test_cli_translate_defaults_editor_and_cheap_models_and_editor_input(tmp_pat
     paths = store.WorkspacePaths.for_book(book)
     worker = PipelineWorker(paths)
     install_worker(monkeypatch, worker)
-    assert main(["translate", str(book), "--translation-model", DRAFT_MODEL]) == 0
+    assert main(["translate", str(book), "--translation-model", DRAFT_MODEL, "--auto"]) == 0
     meta = read_row(paths, "book_meta")
     chapter = read_row(paths, "chapters")
     assert meta["translation_model"] == DRAFT_MODEL
@@ -234,6 +234,7 @@ def test_cli_translate_editor_model_defaults_cheap_model_to_editor(tmp_path, mon
                 DRAFT_MODEL,
                 "--editor-model",
                 EDITOR_MODEL,
+                "--auto",
             ]
         )
         == 0
@@ -266,6 +267,7 @@ def test_cli_translate_explicit_cheap_model_and_editor_input_are_persisted(tmp_p
                 CHEAP_MODEL,
                 "--editor-input",
                 "16k",
+                "--auto",
             ]
         )
         == 0
@@ -333,6 +335,7 @@ def test_existing_book_resume_resolves_saved_model_precedence(tmp_path):
             paths.book_path,
             translation_model="provider/new-draft:low",
             client=client,
+            auto=True,
         )
     meta = read_row(paths, "book_meta")
     assert meta["translation_model"] == "provider/new-draft:low"
@@ -365,7 +368,7 @@ def test_edit_calibration_tightens_edit_sections_independently_of_draft(tmp_path
             )
     worker = PipelineWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        run_translation(paths.book_path, client=client)
+        run_translation(paths.book_path, client=client, auto=True)
 
     assert len(worker.draft_roots) == 1
     assert len(worker.proofread_roots) == 2
@@ -392,7 +395,7 @@ def test_length_truncation_halves_merged_draft_span_at_unblocked_boundary(tmp_pa
         proofread_actions=[LENGTH, None, None],
     )
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, client=client)
+        result = run_translation(paths.book_path, client=client, auto=True)
 
     assert len(worker.proofread_roots) == 3
     assert [
@@ -433,7 +436,7 @@ def test_length_truncation_halves_edit_section_at_paragraph_boundary(tmp_path):
     paths = make_paths(tmp_path, (("p1", "p2", "p3", "p4"),))
     worker = PipelineWorker(paths, proofread_actions=[LENGTH, None, None])
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, client=client)
+        result = run_translation(paths.book_path, client=client, auto=True)
 
     assert len(worker.proofread_roots) == 3
     assert [
@@ -467,7 +470,7 @@ def test_single_paragraph_proofread_length_truncation_halts_before_tx2(tmp_path)
         OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client,
         pytest.raises(RunnerHaltError) as caught,
     ):
-        run_translation(paths.book_path, client=client)
+        run_translation(paths.book_path, client=client, auto=True)
 
     chapter = read_row(paths, "chapters")
     meta = read_row(paths, "book_meta")
@@ -499,6 +502,7 @@ def test_revision_duplication_retries_only_offending_edit_section(tmp_path):
             paths.book_path,
             client=client,
             edit_sectioner=lambda source: [list(source[:2]), list(source[2:])],
+            auto=True,
         )
 
     section1_calls = [
@@ -541,6 +545,7 @@ def test_structural_retry_exhaustion_halts_before_tx2_without_publishing(tmp_pat
             paths.book_path,
             client=client,
             edit_sectioner=lambda source: [list(source[:2]), list(source[2:])],
+            auto=True,
         )
 
     section1_calls = [
@@ -583,6 +588,7 @@ def test_editor_input_overflow_uses_windowed_context_and_logs_advisory(tmp_path)
             paths.book_path,
             editor_input_budget=2_500,
             client=client,
+            auto=True,
         )
 
     assert result.published is True
@@ -646,7 +652,7 @@ def test_two_checkpoint_crash_recovery_exports_only_completed_and_resumes_withou
         OmpClient(logs_dir=paths.logs_dir, subprocess_runner=crash_worker) as client,
         pytest.raises(RunnerHaltError),
     ):
-        run_translation(paths.book_path, client=client)
+        run_translation(paths.book_path, client=client, auto=True)
 
     chapter2 = read_row(paths, "chapters", "WHERE chapter_num = 2")
     meta = read_row(paths, "book_meta")
@@ -812,6 +818,7 @@ def test_standalone_review_selects_unreviewed_generated_chapters_and_preserves_b
             editor_model=new_editor,
             cheap_model=new_cheap,
             client=client,
+            auto=True,
         )
 
     assert worker.draft_roots == []

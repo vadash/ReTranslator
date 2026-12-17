@@ -179,7 +179,7 @@ def test_default_proofreading_repair_refreshes_memory_once_and_commits_tx2(tmp_p
         alignment_responder=valid_alignment_data,
     )
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, client=client)
+        result = run_translation(paths.book_path, client=client, auto=True)
 
     chapter = read_row(paths, "chapters", "WHERE chapter_num = 2")
     meta = read_row(paths, "book_meta")
@@ -289,7 +289,7 @@ def test_no_review_q140_surface_defect_repairs_without_focused_review(tmp_path):
         repair_responder=repair_responder,
     )
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, no_review=True, client=client)
+        result = run_translation(paths.book_path, no_review=True, client=client, auto=True)
 
     chapter = read_row(paths, "chapters")
     assert result.published is True
@@ -510,7 +510,7 @@ def test_mixed_repair_windows_cap_and_rejected_gate_persist_advisories_and_fix(t
         alignment_responder=alignment_responder,
     )
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, no_review=True, client=client)
+        result = run_translation(paths.book_path, no_review=True, client=client, auto=True)
 
     chapter = read_row(paths, "chapters")
     assert result.published is True
@@ -609,7 +609,7 @@ def test_continuity_escalation_logs_advisory_conflict_deduped_and_keeps_prose(tm
         repair_responder=repair_responder,
     )
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, client=client)
+        result = run_translation(paths.book_path, client=client, auto=True)
 
     chapter = read_row(paths, "chapters", "WHERE chapter_num = 2")
     assert result.published is True
@@ -725,7 +725,7 @@ def test_prompt_evidence_provenance_covers_missing_retrieval_and_ignored(tmp_pat
         focused_review_responder=focused_responder,
     )
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, no_review=True, client=client)
+        result = run_translation(paths.book_path, no_review=True, client=client, auto=True)
 
     chapter = read_row(paths, "chapters", "WHERE chapter_num = 2")
     assert result.published is True
@@ -784,7 +784,7 @@ def test_stem_lookback_candidates_are_not_promoted_to_glossary(tmp_path):
         focused_review_responder=focused_responder,
     )
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, no_review=True, client=client)
+        result = run_translation(paths.book_path, no_review=True, client=client, auto=True)
 
     assert result.published is True
     assert observed == {

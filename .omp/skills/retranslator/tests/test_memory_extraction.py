@@ -952,7 +952,7 @@ def test_run_translation_validates_overrides_before_writing_run_state(tmp_path):
         OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client,
         pytest.raises(export.OverridesValidationError),
     ):
-        run_translation(paths.book_path, client=client, no_review=True)
+        run_translation(paths.book_path, client=client, no_review=True, auto=True)
 
     assert paths.db_path.read_bytes() == snapshot
     assert worker.payloads == []

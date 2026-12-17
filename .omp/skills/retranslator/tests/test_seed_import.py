@@ -655,6 +655,7 @@ def test_seed_chapters_imports_verbatim_and_bootstraps_memory_end_to_end(tmp_pat
             client=client,
             no_review=False,
             chapters_range="1-2",
+            auto=True,
         )
     assert review_summary.chapters_translated == 0
     assert review_worker.models == []
@@ -669,6 +670,7 @@ def test_seed_chapters_imports_verbatim_and_bootstraps_memory_end_to_end(tmp_pat
             client=client,
             no_review=True,
             chapters_range="3",
+            auto=True,
         )
     assert summary.chapters_translated == 1
     assert len(ch3_worker.draft_roots) == 1

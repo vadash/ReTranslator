@@ -9,12 +9,16 @@ from _proofread_harness import (
     EDITOR_MODEL,
     PipelineWorker,
     execute,
+    install_worker,
+    log_records,
     make_paths,
     query_rows,
     read_row,
+    write_book,
 )
 
-from retranslator import lifecycle, runner, sample, store
+from retranslator import export, lifecycle, runner, sample, store
+from retranslator.__main__ import main
 
 
 def _build_sample(paths, chapter_nums, worker):
@@ -616,3 +620,422 @@ def test_rejection_crash_between_replace_and_meta_commit_forces_bundle_rebuild(
     recovered = sample.show_sample(paths.book_path)
     assert recovered.rebuilt_export is True
     assert read_row(paths, "book_meta")["sample_export_complete"] == 1
+
+
+def test_run_translation_generates_sample_for_fresh_book_and_translates_nothing(
+    tmp_path, monkeypatch
+):
+    paths = make_paths(
+        tmp_path,
+        (("first sample paragraph",), ("second sample paragraph",)),
+    )
+    worker = PipelineWorker(paths)
+    install_worker(monkeypatch, worker)
+
+    result = runner.run_translation(paths.book_path)
+
+    assert result.awaiting_sample_approval is True
+    assert result.chapters_translated == 0
+    assert result.sample_presentation is not None
+    presentation = result.sample_presentation
+    assert presentation.sample_chapters == (1, 2)
+    meta = read_row(paths, "book_meta")
+    assert meta["sample_status"] == "pending"
+    assert meta["sample_export_complete"] == 1
+    assert meta["sample_chapters_json"] == "[1, 2]"
+    assert meta["run_state"] == "idle"
+    assert meta["content_version"] == 0
+    assert meta["published_version"] == 0
+    assert paths.sample_db.is_file()
+    assert not paths.sample_build_db.exists()
+    for bundle_path in (
+        paths.sample_original_path,
+        paths.sample_translation_path,
+        paths.sample_glossary_path,
+    ):
+        assert bundle_path.is_file()
+    for chapter_num in (1, 2):
+        chapter = read_row(paths, "chapters", "WHERE chapter_num = ?", (chapter_num,))
+        assert chapter["translation_status"] == "pending"
+        assert chapter["proofread_status"] == "pending"
+        assert chapter["draft_prose"] is None
+        assert chapter["final_prose"] is None
+        assert chapter["summary_l0"] is None
+    for table in (
+        "glossary",
+        "character_facts",
+        "dialogue_records",
+        "chapter_entities",
+        "section_calibration",
+        "review_queue",
+    ):
+        assert query_rows(paths, f"SELECT COUNT(*) AS count FROM {table}")[0]["count"] == 0
+    assert worker.draft_models == [DRAFT_MODEL, DRAFT_MODEL]
+    assert worker.proofread_models == [EDITOR_MODEL, EDITOR_MODEL]
+    summary = result.format_summary()
+    assert "0 production chapters" in summary
+    assert "Sample approval" in summary
+    for bundle_path in (
+        paths.sample_original_path,
+        paths.sample_translation_path,
+        paths.sample_glossary_path,
+    ):
+        assert str(bundle_path) in summary
+    assert "Evaluation prompt:" in summary
+    assert "glossary-overrides.tsv" in summary
+    assert "style.md" in summary
+
+
+def test_cli_translate_pending_sample_rerun_rebuilds_incomplete_export_without_worker(
+    tmp_path, monkeypatch, capsys
+):
+    book = write_book(tmp_path, (("first cli sample",), ("second cli sample",)))
+    paths = store.WorkspacePaths.for_book(book)
+    install_worker(monkeypatch, PipelineWorker(paths))
+
+    assert main(["translate", str(book), "--translation-model", DRAFT_MODEL]) == 0
+    first_out = capsys.readouterr().out
+    assert "awaiting Sample approval" in first_out
+    assert str(paths.sample_original_path) in first_out
+    assert "glossary-overrides.tsv" in first_out
+    meta = read_row(paths, "book_meta")
+    assert meta["sample_status"] == "pending"
+    assert meta["sample_export_complete"] == 1
+    assert read_row(paths, "chapters", "WHERE chapter_num = 1")["final_prose"] is None
+
+    translation_before = paths.sample_translation_path.read_bytes()
+    execute(paths, "UPDATE book_meta SET sample_export_complete = 0 WHERE id = 1")
+    paths.sample_translation_path.unlink()
+    idle_worker = PipelineWorker(paths)
+    install_worker(monkeypatch, idle_worker)
+    assert main(["translate", str(book)]) == 0
+    second_out = capsys.readouterr().out
+    assert idle_worker.models == []
+    assert read_row(paths, "book_meta")["sample_export_complete"] == 1
+    assert paths.sample_translation_path.read_bytes() == translation_before
+    assert "rebuilt from sample/sample.db" in second_out
+    assert read_row(paths, "book_meta")["sample_status"] == "pending"
+    assert read_row(paths, "chapters", "WHERE chapter_num = 1")["final_prose"] is None
+
+    glossary_before = paths.sample_glossary_path.read_bytes()
+    paths.sample_glossary_path.unlink()
+    third_worker = PipelineWorker(paths)
+    install_worker(monkeypatch, third_worker)
+    assert main(["translate", str(book)]) == 0
+    third_out = capsys.readouterr().out
+    assert third_worker.models == []
+    assert paths.sample_glossary_path.read_bytes() == glossary_before
+    assert "rebuilt from sample/sample.db" in third_out
+    assert read_row(paths, "book_meta")["sample_export_complete"] == 1
+
+
+def test_zero_untranslated_story_chapters_skips_sampling(tmp_path, monkeypatch):
+    paths = make_paths(tmp_path, (("seeded source",), ("also seeded",)))
+    execute(
+        paths,
+        "UPDATE chapters SET origin = 'seed', translation_status = 'seeded', "
+        "proofread_status = 'exempt', draft_prose = ?, final_prose = ?, "
+        "translated_heading = 'Глава'",
+        (json.dumps(["Сид"], ensure_ascii=False), json.dumps(["Сид"], ensure_ascii=False)),
+    )
+    worker = PipelineWorker(paths)
+    install_worker(monkeypatch, worker)
+
+    result = runner.run_translation(paths.book_path)
+
+    assert result.awaiting_sample_approval is False
+    assert result.sample_presentation is None
+    assert result.chapters_translated == 0
+    assert read_row(paths, "book_meta")["sample_status"] == "none"
+    assert not paths.sample_db.exists()
+    assert not paths.sample_build_db.exists()
+    assert not paths.sample_original_path.exists()
+    assert worker.models == []
+
+
+def test_already_translated_book_skips_sampling(tmp_path, monkeypatch):
+    paths = make_paths(tmp_path, (("translated source",),))
+    prose = json.dumps(["Финал"], ensure_ascii=False)
+    execute(
+        paths,
+        "UPDATE chapters SET translation_status = 'translated', proofread_status = 'completed', "
+        "draft_prose = ?, final_prose = ?, translated_heading = 'Глава'",
+        (prose, prose),
+    )
+    worker = PipelineWorker(paths)
+    install_worker(monkeypatch, worker)
+
+    result = runner.run_translation(paths.book_path, no_review=False)
+
+    assert result.awaiting_sample_approval is False
+    assert result.sample_presentation is None
+    assert read_row(paths, "book_meta")["sample_status"] == "none"
+    assert not paths.sample_db.exists()
+    assert not paths.sample_original_path.exists()
+    assert worker.models == []
+
+
+def test_full_sample_approval_lifecycle_via_cli_never_reprompts(tmp_path, monkeypatch, capsys):
+    book = write_book(
+        tmp_path,
+        tuple((f"Alice chapter {number} source",) for number in range(1, 6)),
+    )
+    paths = store.WorkspacePaths.for_book(book)
+    sample_worker = PipelineWorker(paths)
+    install_worker(monkeypatch, sample_worker)
+
+    assert main(["translate", str(book), "--translation-model", DRAFT_MODEL]) == 0
+    initial_out = capsys.readouterr().out
+    assert "awaiting Sample approval" in initial_out
+    meta = read_row(paths, "book_meta")
+    assert meta["sample_status"] == "pending"
+    assert meta["sample_export_complete"] == 1
+    assert meta["sample_chapters_json"] == "[1, 2, 3]"
+    assert meta["content_version"] == 0
+    assert len(sample_worker.draft_models) == 3
+    assert read_row(paths, "chapters", "WHERE chapter_num = 4")["draft_prose"] is None
+
+    bundle_before = {
+        bundle_path: bundle_path.read_bytes()
+        for bundle_path in (
+            paths.sample_original_path,
+            paths.sample_translation_path,
+            paths.sample_glossary_path,
+        )
+    }
+    paths.overrides_path.write_text(
+        "source\ttarget\ttype\tnotes\nAlice\tАлиса\tcharacter\tmain\n",
+        encoding="utf-8",
+    )
+    paths.style_path.write_text("Style marker one", encoding="utf-8")
+    for bundle_path, content in bundle_before.items():
+        assert bundle_path.read_bytes() == content
+    assert main(["sample", "show", str(book)]) == 0
+    show_out = capsys.readouterr().out
+    assert str(paths.sample_original_path) in show_out
+    assert "Evaluation prompt:" in show_out
+
+    reject_worker = PipelineWorker(paths)
+    install_worker(monkeypatch, reject_worker)
+    assert main(["sample", "reject", str(book)]) == 0
+    capsys.readouterr()
+    meta = read_row(paths, "book_meta")
+    assert meta["sample_status"] == "pending"
+    assert meta["sample_export_complete"] == 1
+    assert meta["sample_chapters_json"] == "[1, 2, 3]"
+    assert len(reject_worker.draft_models) == 3
+    assert "Style marker one" in ElementTree.tostring(
+        reject_worker.draft_roots[0], encoding="unicode"
+    )
+    assert "Алиса" in ElementTree.tostring(reject_worker.draft_roots[0], encoding="unicode")
+    assert "Alice\tАлиса" in paths.sample_glossary_path.read_text(encoding="utf-8")
+    assert not paths.sample_build_db.exists()
+    assert read_row(paths, "chapters", "WHERE chapter_num = 1")["final_prose"] is None
+
+    assert main(["sample", "approve", str(book)]) == 0
+    approve_out = capsys.readouterr().out
+    assert "approved" in approve_out
+    meta = read_row(paths, "book_meta")
+    assert meta["sample_status"] == "approved"
+    assert meta["sample_export_complete"] == 0
+    assert not paths.sample_db.exists()
+    assert not paths.sample_build_db.exists()
+
+    production_worker = PipelineWorker(paths)
+    install_worker(monkeypatch, production_worker)
+    assert main(["translate", str(book), "--chapters", "1-3"]) == 0
+    production_out = capsys.readouterr().out
+    assert "awaiting Sample approval" not in production_out
+    assert len(production_worker.draft_models) == 3
+    assert "Style marker one" in ElementTree.tostring(
+        production_worker.draft_roots[0], encoding="unicode"
+    )
+    meta = read_row(paths, "book_meta")
+    assert meta["sample_status"] == "approved"
+    assert meta["content_version"] == 3
+    for chapter_num in (1, 2, 3):
+        chapter = read_row(paths, "chapters", "WHERE chapter_num = ?", (chapter_num,))
+        assert chapter["translation_status"] == "translated"
+        assert chapter["final_prose"] is not None
+    assert read_row(paths, "chapters", "WHERE chapter_num = 4")["final_prose"] is None
+
+    paths.overrides_path.write_text(
+        "source\ttarget\ttype\tnotes\nAlice\tАлиса-новая\tcharacter\tnew\n",
+        encoding="utf-8",
+    )
+    paths.style_path.write_text("Style marker two", encoding="utf-8")
+    later_worker = PipelineWorker(paths)
+    install_worker(monkeypatch, later_worker)
+    assert (
+        main(
+            [
+                "translate",
+                str(book),
+                "--chapters",
+                "4-5",
+                "--editor-model",
+                EDITOR_MODEL,
+            ]
+        )
+        == 0
+    )
+    later_out = capsys.readouterr().out
+    assert "awaiting Sample approval" not in later_out
+    assert len(later_worker.draft_models) == 2
+    later_prompt = ElementTree.tostring(later_worker.draft_roots[0], encoding="unicode")
+    assert "Style marker two" in later_prompt
+    assert "Алиса-новая" in later_prompt
+    meta = read_row(paths, "book_meta")
+    assert meta["sample_status"] == "approved"
+    assert meta["editor_model"] == EDITOR_MODEL
+    assert meta["content_version"] == 5
+    for chapter_num in (4, 5):
+        chapter = read_row(paths, "chapters", "WHERE chapter_num = ?", (chapter_num,))
+        assert chapter["final_prose"] is not None
+
+
+def test_run_translation_auto_bypasses_sample_from_none(tmp_path, monkeypatch):
+    paths = make_paths(tmp_path, (("one auto",), ("two auto",)))
+    worker = PipelineWorker(paths)
+    install_worker(monkeypatch, worker)
+
+    result = runner.run_translation(paths.book_path, auto=True, no_review=True)
+
+    assert result.awaiting_sample_approval is False
+    assert result.sample_presentation is None
+    meta = read_row(paths, "book_meta")
+    assert meta["sample_status"] == "approved"
+    assert meta["sample_export_complete"] == 0
+    assert meta["auto_approve"] == 1
+    assert not paths.sample_db.exists()
+    assert not paths.sample_build_db.exists()
+    assert meta["content_version"] == 2
+    assert len(worker.draft_models) == 2
+    records = log_records(paths)
+    assert [record["outcome"] for record in records if record["stage"] == "sample"] == [
+        "auto_bypass"
+    ]
+    assert read_row(paths, "chapters", "WHERE chapter_num = 1")["final_prose"] is not None
+
+
+def test_cli_translate_auto_bypasses_pending_sample_and_deletes_dbs(
+    tmp_path, monkeypatch, capsys
+):
+    paths = make_paths(tmp_path, (("one pending auto",), ("two pending auto",)))
+    install_worker(monkeypatch, PipelineWorker(paths))
+    first = runner.run_translation(paths.book_path)
+    assert first.awaiting_sample_approval is True
+    assert paths.sample_db.is_file()
+    paths.sample_build_db.write_bytes(b"stale")
+    records_before = len(log_records(paths))
+
+    production_worker = PipelineWorker(paths)
+    install_worker(monkeypatch, production_worker)
+    assert main(["translate", str(paths.book_path), "--auto", "--no-review"]) == 0
+    capsys.readouterr()
+
+    meta = read_row(paths, "book_meta")
+    assert meta["sample_status"] == "approved"
+    assert meta["auto_approve"] == 1
+    assert meta["sample_export_complete"] == 0
+    assert not paths.sample_db.exists()
+    assert not paths.sample_build_db.exists()
+    assert meta["content_version"] == 2
+    assert len(production_worker.draft_models) == 2
+    new_records = log_records(paths)[records_before:]
+    assert not any(
+        record["stage"] == "sample" and record["outcome"] != "auto_bypass"
+        for record in new_records
+    )
+    assert any(
+        record["stage"] == "sample" and record["outcome"] == "auto_bypass"
+        for record in new_records
+    )
+
+
+def test_status_reports_sample_state_chapters_export_and_bundle_paths(tmp_path, capsys):
+    paths = make_paths(
+        tmp_path,
+        (("status one",), ("status two",), ("status three",), ("status four",)),
+    )
+    _build_sample(paths, [1, 2, 3], PipelineWorker(paths))
+
+    status = export.get_status(paths.book_path)
+
+    assert status.sample_status == "pending"
+    assert status.sample_chapters == (1, 2, 3)
+    assert status.sample_export_complete is True
+    expected_paths = (
+        paths.sample_original_path,
+        paths.sample_translation_path,
+        paths.sample_glossary_path,
+    )
+    assert status.sample_bundle_paths == expected_paths
+    data = status.to_dict()
+    assert data["sample_status"] == "pending"
+    assert data["sample_chapters"] == [1, 2, 3]
+    assert data["sample_export_complete"] is True
+    assert data["sample_bundle_paths"] == [str(path) for path in expected_paths]
+    assert json.loads(json.dumps(data)) == data
+    formatted = status.format_status()
+    assert "Sample status: pending" in formatted
+    assert "Sample chapters: 1, 2, 3" in formatted
+    assert "Sample export complete: yes" in formatted
+    for bundle_path in expected_paths:
+        assert str(bundle_path) in formatted
+
+    assert main(["status", str(paths.book_path), "--json"]) == 0
+    cli_data = json.loads(capsys.readouterr().out)
+    assert cli_data["sample_status"] == "pending"
+    assert cli_data["sample_chapters"] == [1, 2, 3]
+    assert cli_data["sample_export_complete"] is True
+    assert cli_data["sample_bundle_paths"] == [str(path) for path in expected_paths]
+    assert main(["status", str(paths.book_path)]) == 0
+    assert "Sample status: pending" in capsys.readouterr().out
+
+    sample.approve_sample(paths.book_path)
+    approved = export.get_status(paths.book_path)
+    assert approved.sample_status == "approved"
+    assert approved.sample_export_complete is False
+    assert approved.sample_bundle_paths is None
+
+
+def test_run_translation_crash_mid_sample_build_leaves_book_clean_and_resumes(
+    tmp_path, monkeypatch
+):
+    paths = make_paths(tmp_path, (("crash one",), ("crash two",)))
+    install_worker(monkeypatch, PipelineWorker(paths))
+    real_run_sample = runner.run_sample_chapters_in_db
+
+    def crash_after_partial_build(workspace_paths, sample_db_path, chapter_nums, **kwargs):
+        real_run_sample(workspace_paths, sample_db_path, chapter_nums[:1], **kwargs)
+        raise RuntimeError("sample mid-build crash")
+
+    monkeypatch.setattr(runner, "run_sample_chapters_in_db", crash_after_partial_build)
+    with pytest.raises(RuntimeError, match="sample mid-build crash"):
+        runner.run_translation(paths.book_path)
+
+    meta = read_row(paths, "book_meta")
+    assert meta["run_state"] == "idle"
+    assert meta["sample_status"] == "none"
+    assert meta["sample_export_complete"] == 0
+    assert not paths.sample_db.exists()
+    assert paths.sample_build_db.is_file()
+    assert not paths.sample_original_path.exists()
+    for chapter_num in (1, 2):
+        chapter = read_row(paths, "chapters", "WHERE chapter_num = ?", (chapter_num,))
+        assert chapter["draft_prose"] is None
+        assert chapter["final_prose"] is None
+
+    monkeypatch.setattr(runner, "run_sample_chapters_in_db", real_run_sample)
+    retry_worker = PipelineWorker(paths)
+    install_worker(monkeypatch, retry_worker)
+    result = runner.run_translation(paths.book_path)
+
+    assert result.awaiting_sample_approval is True
+    assert result.sample_presentation is not None
+    assert result.sample_presentation.sample_chapters == (1, 2)
+    assert not paths.sample_build_db.exists()
+    assert paths.sample_db.is_file()
+    assert len(retry_worker.draft_models) == 2
+    assert read_row(paths, "book_meta")["sample_status"] == "pending"

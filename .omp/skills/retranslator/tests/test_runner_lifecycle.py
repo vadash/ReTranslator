@@ -163,7 +163,7 @@ def test_pause_after_tx1_skips_proofreading_and_resume_runs_proofreading(tmp_pat
 
     worker = PipelineWorker(paths, draft_responder=draft_responder)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, client=client)
+        result = run_translation(paths.book_path, client=client, auto=True)
 
     meta = read_row(paths, "book_meta")
     chapter = read_row(paths, "chapters")
@@ -183,7 +183,7 @@ def test_pause_after_tx1_skips_proofreading_and_resume_runs_proofreading(tmp_pat
 
     resume_worker = PipelineWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=resume_worker) as client:
-        resumed = run_translation(paths.book_path, client=client)
+        resumed = run_translation(paths.book_path, client=client, auto=True)
 
     chapter = read_row(paths, "chapters")
     meta = read_row(paths, "book_meta")
@@ -208,7 +208,7 @@ def test_pause_after_tx2_and_publication_does_not_start_next_chapter(tmp_path):
 
     worker = PipelineWorker(paths, proofread_responder=proofread_responder)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, client=client)
+        result = run_translation(paths.book_path, client=client, auto=True)
 
     meta = read_row(paths, "book_meta")
     chapter1 = read_row(paths, "chapters", "WHERE chapter_num = 1")
@@ -253,6 +253,7 @@ def test_pause_during_quota_cooldown_wakes_runner_and_pauses_cleanly(tmp_path):
             now_fn=clock,
             sleep_fn=sleep,
             pause_poll_interval=PAUSE_POLL_INTERVAL_SECONDS,
+            auto=True,
         )
 
     meta = read_row(paths, "book_meta")
@@ -288,6 +289,7 @@ def test_quota_cooldown_auto_resumes_same_stage_and_model(tmp_path):
             now_fn=clock,
             sleep_fn=sleep,
             pause_poll_interval=5,
+            auto=True,
         )
 
     meta = read_row(paths, "book_meta")
@@ -337,6 +339,7 @@ def test_quota_restart_honors_remaining_wait_before_any_worker(tmp_path):
             now_fn=clock,
             sleep_fn=clock.sleep,
             pause_poll_interval=5,
+            auto=True,
         )
 
     meta = read_row(paths, "book_meta")
@@ -363,6 +366,7 @@ def test_quota_without_future_reset_pauses_without_sleeping_or_switching_models(
             no_review=True,
             now_fn=clock,
             sleep_fn=clock.sleep,
+            auto=True,
         )
 
     meta = read_row(paths, "book_meta")
@@ -385,7 +389,7 @@ def test_transient_failure_halts_after_five_attempts_then_fresh_resume_succeeds(
     )
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
         with pytest.raises(RunnerHaltError) as caught:
-            run_translation(paths.book_path, client=client, no_review=True)
+            run_translation(paths.book_path, client=client, no_review=True, auto=True)
         assert caught.value.stage == "draft"
         assert worker.invocations["draft"] == 5
         meta = read_row(paths, "book_meta")
@@ -394,7 +398,7 @@ def test_transient_failure_halts_after_five_attempts_then_fresh_resume_succeeds(
         assert read_row(paths, "chapters")["draft_prose"] is None
         assert meta["content_version"] == 0
 
-        result = run_translation(paths.book_path, client=client, no_review=True)
+        result = run_translation(paths.book_path, client=client, no_review=True, auto=True)
 
     meta = read_row(paths, "book_meta")
     assert result.chapters_translated == 1
@@ -409,14 +413,14 @@ def test_schema_failure_halts_after_three_attempts_then_fresh_resume_succeeds(tm
     worker = FailingWorker(paths, fail_kind="alignment", failure_kind="schema", failures=3)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
         with pytest.raises(RunnerHaltError) as caught:
-            run_translation(paths.book_path, client=client, no_review=True)
+            run_translation(paths.book_path, client=client, no_review=True, auto=True)
         assert caught.value.stage == "alignment"
         assert worker.invocations["alignment"] == 3
         meta = read_row(paths, "book_meta")
         assert meta["run_state"] == "halted"
         assert read_row(paths, "chapters")["draft_prose"] is None
 
-        result = run_translation(paths.book_path, client=client, no_review=True)
+        result = run_translation(paths.book_path, client=client, no_review=True, auto=True)
 
     assert result.chapters_translated == 1
     assert worker.invocations["alignment"] == 4
@@ -445,12 +449,12 @@ def test_structural_alignment_failure_halts_after_three_attempts_then_fresh_resu
     worker = PipelineWorker(paths, alignment_responder=alignment_responder)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
         with pytest.raises(RunnerHaltError) as caught:
-            run_translation(paths.book_path, client=client, no_review=True)
+            run_translation(paths.book_path, client=client, no_review=True, auto=True)
         assert caught.value.stage == "alignment"
         assert remaining["calls"] == 3
         assert read_row(paths, "chapters")["draft_prose"] is None
 
-        result = run_translation(paths.book_path, client=client, no_review=True)
+        result = run_translation(paths.book_path, client=client, no_review=True, auto=True)
 
     assert result.chapters_translated == 1
     assert remaining["calls"] == 4
@@ -476,7 +480,7 @@ def test_immediate_failure_halts_once_and_persists_error_metadata(
         OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client,
         pytest.raises(RunnerHaltError) as caught,
     ):
-        run_translation(paths.book_path, client=client, no_review=True)
+        run_translation(paths.book_path, client=client, no_review=True, auto=True)
 
     meta = read_row(paths, "book_meta")
     chapter = read_row(paths, "chapters")
@@ -507,7 +511,7 @@ def test_sqlite_write_failure_rolls_back_commit_and_records_halt_when_writable(
         OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client,
         pytest.raises(sqlite3.Error),
     ):
-        run_translation(paths.book_path, client=client, no_review=True)
+        run_translation(paths.book_path, client=client, no_review=True, auto=True)
     stderr = capsys.readouterr().err
     chapter = read_row(paths, "chapters")
     meta = read_row(paths, "book_meta")
@@ -535,7 +539,7 @@ def test_abrupt_stop_is_detected_logged_and_exposed_on_result(tmp_path):
     execute(paths, "UPDATE book_meta SET run_state = 'running' WHERE id = 1")
     worker = PipelineWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, client=client, no_review=True)
+        result = run_translation(paths.book_path, client=client, no_review=True, auto=True)
 
     assert result.abrupt_stop_status == prior
     assert result.run_state == "idle"
@@ -560,7 +564,7 @@ def test_unwritable_readonly_database_reports_stderr_and_leaves_database_unchang
             OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client,
             pytest.raises(sqlite3.Error),
         ):
-            run_translation(paths.book_path, client=client, no_review=True)
+            run_translation(paths.book_path, client=client, no_review=True, auto=True)
         stderr = capsys.readouterr().err
         assert "sqlite" in stderr.lower()
         assert str(paths.db_path) in stderr
@@ -641,7 +645,7 @@ def test_locked_windows_export_marks_stale_continues_and_resumed_run_catches_up(
     worker = PipelineWorker(paths, draft_responder=draft_responder)
     try:
         with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-            first = run_translation(paths.book_path, client=client, no_review=True)
+            first = run_translation(paths.book_path, client=client, no_review=True, auto=True)
     finally:
         locked.release()
 
@@ -703,7 +707,7 @@ def test_atomic_status_transitions_and_structured_runner_log_fields(tmp_path, mo
 
     worker = PipelineWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, client=client, now_fn=now_fn)
+        result = run_translation(paths.book_path, client=client, now_fn=now_fn, auto=True)
 
     assert result.run_state == "idle"
     stages = [status.stage for status in captured]
@@ -773,7 +777,7 @@ def test_locked_glossary_logs_glossary_stale_output_path(tmp_path, monkeypatch):
 
     monkeypatch.setattr(export, "export_book", fail_glossary)
     with OmpClient(subprocess_runner=worker, logs_dir=paths.logs_dir) as client:
-        summary = run_translation(paths.book_path, client=client, no_review=True)
+        summary = run_translation(paths.book_path, client=client, no_review=True, auto=True)
     assert summary.published is False
     records = log_records(paths)
     stale = [record for record in records if record["outcome"] == "stale_output"]
@@ -793,7 +797,7 @@ def test_transient_retry_emits_structured_retry_lines_in_runner_log(tmp_path):
         return worker(argv, **kwargs)
 
     with OmpClient(subprocess_runner=flaky_worker, logs_dir=paths.logs_dir) as client:
-        summary = run_translation(paths.book_path, client=client, no_review=True)
+        summary = run_translation(paths.book_path, client=client, no_review=True, auto=True)
     assert summary.chapters_translated == 1
     records = log_records(paths)
     retries = [record for record in records if record["outcome"] == "retry"]
@@ -812,6 +816,6 @@ def test_overrides_dirty_after_prior_export_catches_up_glossary_on_resume(tmp_pa
     )
     worker = PipelineWorker(paths)
     with OmpClient(subprocess_runner=worker, logs_dir=paths.logs_dir) as client:
-        run_translation(paths.book_path, client=client, no_review=True)
+        run_translation(paths.book_path, client=client, no_review=True, auto=True)
     assert paths.glossary_path.is_file()
     assert "Король" in paths.glossary_path.read_text(encoding="utf-8")

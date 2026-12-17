@@ -121,7 +121,7 @@ def test_regenerate_takes_verified_pre_operation_backup_and_keeps_counter(tmp_pa
     paths = make_paths(tmp_path, (("abcdefghij",), ("klmnopqrst",)))
     initial_worker = PipelineWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=initial_worker) as client:
-        assert run_translation(paths.book_path, client=client).chapters_translated == 2
+        assert run_translation(paths.book_path, client=client, auto=True).chapters_translated == 2
     execute(paths, "UPDATE book_meta SET chapters_since_backup = 7 WHERE id = 1")
     old_ch2 = dict(read_row(paths, "chapters", "WHERE chapter_num = 2"))
 
@@ -132,6 +132,7 @@ def test_regenerate_takes_verified_pre_operation_backup_and_keeps_counter(tmp_pa
             regenerate=True,
             chapters_range="2",
             client=client,
+            auto=True,
         )
 
     assert result.chapters_translated == 1
@@ -174,7 +175,7 @@ def test_regenerate_backup_failure_halts_before_marking_and_worker_calls(tmp_pat
     paths = make_paths(tmp_path, (("abcdefghij",), ("klmnopqrst",)))
     initial_worker = PipelineWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=initial_worker) as client:
-        assert run_translation(paths.book_path, client=client).chapters_translated == 2
+        assert run_translation(paths.book_path, client=client, auto=True).chapters_translated == 2
     earlier = store.create_verified_backup(paths)
     earlier_bytes = earlier.backup_path.read_bytes()
     execute(paths, "UPDATE book_meta SET chapters_since_backup = 7 WHERE id = 1")
@@ -195,6 +196,7 @@ def test_regenerate_backup_failure_halts_before_marking_and_worker_calls(tmp_pat
             regenerate=True,
             chapters_range="2",
             client=client,
+            auto=True,
             verify_backup_fn=failing_verify,
         )
 
@@ -233,7 +235,7 @@ def test_regenerate_skips_seeded_chapters_and_only_regenerates_generated(tmp_pat
 
     initial_worker = PipelineWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=initial_worker) as client:
-        assert run_translation(paths.book_path, client=client).chapters_translated == 2
+        assert run_translation(paths.book_path, client=client, auto=True).chapters_translated == 2
     ch1_before = dict(read_row(paths, "chapters", "WHERE chapter_num = 1"))
     ch3_before = dict(read_row(paths, "chapters", "WHERE chapter_num = 3"))
     assert (
@@ -250,6 +252,7 @@ def test_regenerate_skips_seeded_chapters_and_only_regenerates_generated(tmp_pat
             regenerate=True,
             chapters_range="1-2",
             client=client,
+            auto=True,
         )
 
     assert result.chapters_translated == 1
@@ -278,7 +281,7 @@ def test_regenerate_seed_only_range_marks_nothing_and_calls_no_worker(tmp_path):
         seed_chapters(paths.book_path, seed_file, cheap_model=CHEAP_MODEL, client=client)
     initial_worker = PipelineWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=initial_worker) as client:
-        run_translation(paths.book_path, client=client, chapters_range="2")
+        run_translation(paths.book_path, client=client, chapters_range="2", auto=True)
     ch1_before = dict(read_row(paths, "chapters", "WHERE chapter_num = 1"))
     backups_before = backup_files(paths)
 
@@ -289,6 +292,7 @@ def test_regenerate_seed_only_range_marks_nothing_and_calls_no_worker(tmp_path):
             regenerate=True,
             chapters_range="1",
             client=client,
+            auto=True,
         )
 
     assert result.chapters_translated == 0
@@ -309,7 +313,7 @@ def test_tx1_keeps_old_final_prose_readable_until_proofread_resume_swaps_it(tmp_
     paths = make_paths(tmp_path, (("abcdefghij",), ("klmnopqrst",)))
     initial_worker = PipelineWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=initial_worker) as client:
-        assert run_translation(paths.book_path, client=client).chapters_translated == 2
+        assert run_translation(paths.book_path, client=client, auto=True).chapters_translated == 2
     old_ch2 = dict(read_row(paths, "chapters", "WHERE chapter_num = 2"))
     assert old_ch2["proofread_status"] == "completed"
     assert "Перевод klmnopqrst" in paths.output_txt_path("ru").read_text(encoding="utf-8")
@@ -328,6 +332,7 @@ def test_tx1_keeps_old_final_prose_readable_until_proofread_resume_swaps_it(tmp_
             regenerate=True,
             chapters_range="2",
             client=client,
+            auto=True,
         )
 
     assert caught.value.stage == "proofread"
@@ -348,7 +353,7 @@ def test_tx1_keeps_old_final_prose_readable_until_proofread_resume_swaps_it(tmp_
 
     resume_worker = PipelineWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=resume_worker) as client:
-        resumed = run_translation(paths.book_path, client=client)
+        resumed = run_translation(paths.book_path, client=client, auto=True)
 
     assert resumed.chapters_translated == 1
     assert resume_worker.draft_models == []
@@ -379,7 +384,7 @@ def test_no_review_regenerate_commits_atomically_and_keeps_counter(tmp_path):
 
     initial_worker = PipelineWorker(paths, memory_responder=initial_memory)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=initial_worker) as client:
-        assert run_translation(paths.book_path, client=client).chapters_translated == 2
+        assert run_translation(paths.book_path, client=client, auto=True).chapters_translated == 2
     execute(paths, "UPDATE book_meta SET chapters_since_backup = 7 WHERE id = 1")
     old_ch2 = dict(read_row(paths, "chapters", "WHERE chapter_num = 2"))
     old_meta = dict(read_row(paths, "book_meta"))
@@ -400,6 +405,7 @@ def test_no_review_regenerate_commits_atomically_and_keeps_counter(tmp_path):
             chapters_range="2",
             no_review=True,
             client=client,
+            auto=True,
         )
 
     assert result.chapters_translated == 1
@@ -427,7 +433,7 @@ def test_no_review_regenerate_rolls_back_draft_and_final_together_on_commit_fail
     paths = make_paths(tmp_path, (("abcdefghij",), ("klmnopqrst",)))
     initial_worker = PipelineWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=initial_worker) as client:
-        run_translation(paths.book_path, client=client)
+        run_translation(paths.book_path, client=client, auto=True)
     old_ch2 = dict(read_row(paths, "chapters", "WHERE chapter_num = 2"))
     execute(
         paths,
@@ -449,6 +455,7 @@ def test_no_review_regenerate_rolls_back_draft_and_final_together_on_commit_fail
             chapters_range="2",
             no_review=True,
             client=client,
+            auto=True,
         )
     ch2 = read_row(paths, "chapters", "WHERE chapter_num = 2")
     assert ch2["draft_prose"] == old_ch2["draft_prose"]
@@ -542,7 +549,7 @@ def test_end_to_end_regenerate_prunes_orphans_preserves_later_chapters_and_logs_
 
     initial_worker = PipelineWorker(paths, memory_responder=initial_memory)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=initial_worker) as client:
-        assert run_translation(book, client=client).chapters_translated == 3
+        assert run_translation(book, client=client, auto=True).chapters_translated == 3
 
     ch3_before = dict(read_row(paths, "chapters", "WHERE chapter_num = 3"))
     ch3_facts_before = [

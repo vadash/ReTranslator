@@ -233,7 +233,7 @@ def test_checkpoint_and_optional_publication(tmp_path, no_review):
     )
     worker = RecordedWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, no_review=no_review, client=client)
+        result = run_translation(paths.book_path, no_review=no_review, client=client, auto=True)
     chapter = read_row(paths, "chapters", "WHERE chapter_num = 1")
     meta = read_row(paths, "book_meta")
     assert json.loads(chapter["draft_prose"]) == ["Перевод abcdefghij"]
@@ -284,6 +284,7 @@ def test_only_offending_section_retried_and_exhaustion_halts(tmp_path, failures)
                     paths.book_path,
                     client=client,
                     sectioner=lambda source: [[source[0]], [source[1]]],
+                    auto=True,
                 )
             assert caught.value.stage == "alignment"
             meta = read_row(paths, "book_meta")
@@ -297,7 +298,10 @@ def test_only_offending_section_retried_and_exhaustion_halts(tmp_path, failures)
             assert meta["content_version"] == 0
         else:
             result = run_translation(
-                paths.book_path, client=client, sectioner=lambda source: [[source[0]], [source[1]]]
+                paths.book_path,
+                client=client,
+                sectioner=lambda source: [[source[0]], [source[1]]],
+                auto=True,
             )
             assert result.chapters_translated == 1
             chapter = read_row(paths, "chapters")
@@ -320,11 +324,12 @@ def test_draft_format_failure_retries_before_commit(tmp_path, malformed):
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
         if malformed == 3:
             with pytest.raises(RunnerHaltError, match="paragraph IDs"):
-                run_translation(paths.book_path, client=client)
+                run_translation(paths.book_path, client=client, auto=True)
             assert read_row(paths, "book_meta")["last_error_stage"] == "draft"
             assert read_row(paths, "chapters")["draft_prose"] is None
         else:
-            assert run_translation(paths.book_path, client=client).chapters_translated == 1
+            result = run_translation(paths.book_path, client=client, auto=True)
+            assert result.chapters_translated == 1
     assert worker.drafts == {("abcdefghij",): 3}
 
 
@@ -337,7 +342,7 @@ def test_worker_identity_failure_persists_raw_log_and_halts(tmp_path):
         OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client,
         pytest.raises(RunnerHaltError) as caught,
     ):
-        run_translation(paths.book_path, client=client, no_review=True)
+        run_translation(paths.book_path, client=client, no_review=True, auto=True)
     meta = read_row(paths, "book_meta")
     chapter = read_row(paths, "chapters")
     assert meta["run_state"] == "halted"
@@ -484,7 +489,7 @@ def test_advisory_char_ratio_logged_without_blocking_publication(
         paths, texts=iter(["abcdefghij", "abcdefghij", "abcdefghij", fourth_target])
     )
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, client=client, no_review=True)
+        result = run_translation(paths.book_path, client=client, no_review=True, auto=True)
     rows = review_rows(paths)
     meta = read_row(paths, "book_meta")
     assert result.chapters_translated == 4
@@ -507,7 +512,7 @@ def test_advisory_char_ratio_silent_for_first_three_extreme_chapters(tmp_path):
     paths = make_book(tmp_path, count=3)
     worker = RecordedWorker(paths, texts=iter(["x" * 30, "xxxxx", "x" * 30]))
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, client=client, no_review=True)
+        result = run_translation(paths.book_path, client=client, no_review=True, auto=True)
     assert result.chapters_translated == 3
     assert result.diagnostics_logged == 0
     assert review_rows(paths) == []
@@ -529,7 +534,7 @@ def test_locked_export_target_keeps_chapter_and_continues(tmp_path, monkeypatch)
 
     monkeypatch.setattr(export, "export_book", flaky_export)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, client=client, no_review=True)
+        result = run_translation(paths.book_path, client=client, no_review=True, auto=True)
     meta = read_row(paths, "book_meta")
     assert len(calls) == 2
     assert result.chapters_translated == 2
@@ -589,7 +594,7 @@ def test_locked_export_target_leaves_newer_content_unpublished(tmp_path, monkeyp
         caplog.at_level("WARNING", logger="retranslator.runner"),
         OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client,
     ):
-        result = run_translation(paths.book_path, client=client, no_review=True)
+        result = run_translation(paths.book_path, client=client, no_review=True, auto=True)
     meta = read_row(paths, "book_meta")
     assert result.chapters_translated == 1
     assert result.published is False
@@ -613,6 +618,7 @@ def test_translate_uses_cheap_model_for_alignment_and_persists_settings(tmp_path
             editor_model="provider/editor-model:high",
             cheap_model="provider/cheap-model:low",
             client=client,
+            auto=True,
         )
     meta = read_row(paths, "book_meta")
     assert worker.models == [
@@ -632,7 +638,7 @@ def test_cli_translate_new_book_checkpoints_and_defaults_cheap_model(tmp_path, m
     book.write_text("Chapter 1\n\nabcdefghij\n", encoding="utf-8")
     paths = store.WorkspacePaths.for_book(book)
     install_worker(monkeypatch, RecordedWorker(paths))
-    assert main(["translate", str(book), "--translation-model", MODEL]) == 0
+    assert main(["translate", str(book), "--translation-model", MODEL, "--auto"]) == 0
     out = capsys.readouterr().out
     meta = read_row(paths, "book_meta")
     chapter = read_row(paths, "chapters")
@@ -666,6 +672,7 @@ def test_cli_translate_no_review_publishes_and_logs_advisory(tmp_path, monkeypat
                 "--translation-model",
                 MODEL,
                 "--no-review",
+                "--auto",
             ]
         )
         == 0
@@ -698,6 +705,7 @@ def test_cli_translate_to_english_uses_generic_prompt(tmp_path, monkeypatch):
                 "--to",
                 "en",
                 "--no-review",
+                "--auto",
             ]
         )
         == 0
@@ -716,7 +724,12 @@ def test_cli_translate_preserves_saved_target_lang_when_to_omitted(tmp_path, mon
     prepare_book(book, manual_encoding="utf-8", target_lang="de", translation_model=MODEL)
     paths = store.WorkspacePaths.for_book(book)
     install_worker(monkeypatch, RecordedWorker(paths))
-    assert main(["translate", str(book), "--translation-model", MODEL, "--no-review"]) == 0
+    assert (
+        main(
+            ["translate", str(book), "--translation-model", MODEL, "--no-review", "--auto"]
+        )
+        == 0
+    )
     meta = read_row(paths, "book_meta")
     assert meta["target_lang"] == "de"
     assert paths.output_txt_path("de").exists()
@@ -728,7 +741,7 @@ def test_cli_translate_uses_saved_no_review_when_flag_omitted(tmp_path, monkeypa
     prepare_book(book, manual_encoding="utf-8", translation_model=MODEL, no_review=True)
     paths = store.WorkspacePaths.for_book(book)
     install_worker(monkeypatch, RecordedWorker(paths))
-    assert main(["translate", str(book), "--translation-model", MODEL]) == 0
+    assert main(["translate", str(book), "--translation-model", MODEL, "--auto"]) == 0
     assert read_row(paths, "book_meta")["published_version"] == 1
     assert paths.output_txt_path("ru").exists()
 
@@ -772,7 +785,7 @@ def test_default_sectioning_balances_cjk_chapter_with_heading_and_preceding_cap(
     paths = make_custom_book(tmp_path, [paragraphs])
     worker = RecordedWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        run_translation(paths.book_path, client=client)
+        run_translation(paths.book_path, client=client, auto=True)
 
     payloads = draft_payloads(worker)
     assert len(payloads) == 2
@@ -802,7 +815,7 @@ def test_default_sectioning_keeps_english_chapter_as_one_section(tmp_path):
     paths = make_custom_book(tmp_path, [paragraphs])
     worker = RecordedWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        run_translation(paths.book_path, client=client)
+        run_translation(paths.book_path, client=client, auto=True)
 
     assert len(draft_payloads(worker)) == 1
     assert worker.drafts == {paragraphs: 1}
@@ -816,7 +829,7 @@ def test_calibration_lifecycle_tightens_cap_and_records_committed_draft_sections
     paths = make_custom_book(tmp_path, chapters)
     worker = RecordedWorker(paths, output_tokens=24_000)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        run_translation(paths.book_path, client=client)
+        run_translation(paths.book_path, client=client, auto=True)
 
     groups = []
     for payload in draft_payloads(worker):
@@ -857,7 +870,7 @@ def test_calibration_samples_isolated_by_model_and_role(tmp_path):
             )
     worker = RecordedWorker(paths, output_tokens=24_000)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        run_translation(paths.book_path, client=client)
+        run_translation(paths.book_path, client=client, auto=True)
 
     assert len(draft_payloads(worker)) == 2
     rows = calibration_rows(paths)
@@ -877,7 +890,7 @@ def test_calibration_skips_missing_or_nonpositive_output_tokens(tmp_path, tokens
     paths = make_book(tmp_path)
     worker = RecordedWorker(paths, output_tokens=tokens)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        run_translation(paths.book_path, client=client)
+        run_translation(paths.book_path, client=client, auto=True)
 
     assert read_row(paths, "chapters")["draft_prose"] is not None
     assert calibration_rows(paths) == []
@@ -892,7 +905,7 @@ def test_halted_chapter_records_zero_calibration_samples(tmp_path):
         OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client,
         pytest.raises(RunnerHaltError),
     ):
-        run_translation(paths.book_path, client=client)
+        run_translation(paths.book_path, client=client, auto=True)
 
     assert calibration_rows(paths) == []
     assert read_row(paths, "chapters")["draft_prose"] is None
@@ -908,7 +921,7 @@ def test_length_truncation_halves_recursively_without_retrying_original_size(tmp
         truncated_drafts={paragraphs: 1, paragraphs[:2]: 1},
     )
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, client=client)
+        result = run_translation(paths.book_path, client=client, auto=True)
 
     assert result.chapters_translated == 1
     assert worker.drafts == {
@@ -953,7 +966,7 @@ def test_single_paragraph_length_truncation_halts_before_commit(tmp_path):
         OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client,
         pytest.raises(RunnerHaltError) as caught,
     ):
-        run_translation(paths.book_path, client=client)
+        run_translation(paths.book_path, client=client, auto=True)
 
     assert caught.value.stage == "draft"
     assert worker.drafts[("only paragraph",)] == 1
@@ -981,7 +994,7 @@ def test_alignment_retry_after_halving_redrafts_only_offending_live_section(tmp_
         invalid_alignments=1,
     )
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, client=client)
+        result = run_translation(paths.book_path, client=client, auto=True)
 
     assert result.chapters_translated == 1
     assert worker.drafts[paragraphs] == 1
@@ -1057,7 +1070,7 @@ def test_runner_falls_back_to_section_level_alignment_on_chapter_truncation(tmp_
     paths = make_custom_book(tmp_path, [paragraphs])
     worker = RecordedWorker(paths, alignment_truncations=1)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, client=client)
+        result = run_translation(paths.book_path, client=client, auto=True)
 
     assert result.chapters_translated == 1
     assert len(draft_payloads(worker)) == 2
@@ -1096,7 +1109,7 @@ def test_runner_observability_logs_sectioning_halving_and_fallback(tmp_path, cap
         caplog.at_level("INFO", logger="retranslator.runner"),
         OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client,
     ):
-        result = run_translation(paths.book_path, client=client)
+        result = run_translation(paths.book_path, client=client, auto=True)
 
     assert result.chapters_translated == 1
     log_path = paths.logs_dir / "runner.log"

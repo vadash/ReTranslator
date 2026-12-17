@@ -197,7 +197,7 @@ def test_automatic_backup_triggers_at_interval_and_resets_counter(tmp_path):
     )
     worker = PipelineWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, client=client, no_review=True)
+        result = run_translation(paths.book_path, client=client, no_review=True, auto=True)
 
     assert result.chapters_translated == 1
     meta = read_row(paths, "book_meta")
@@ -227,7 +227,7 @@ def test_retry_of_draft_does_not_double_increment_backup_counter(tmp_path):
 
     worker = PipelineWorker(paths, draft_responder=draft_responder)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, client=client, no_review=True)
+        result = run_translation(paths.book_path, client=client, no_review=True, auto=True)
 
     assert result.chapters_translated == 1
     assert len(worker.draft_roots) == 2
@@ -240,7 +240,7 @@ def test_standalone_review_and_export_preserve_backup_counter(tmp_path):
     paths = make_paths(tmp_path, (("abcdefghij",),))
     worker = PipelineWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        run_translation(paths.book_path, client=client, no_review=True)
+        run_translation(paths.book_path, client=client, no_review=True, auto=True)
     assert read_row(paths, "book_meta")["chapters_since_backup"] == 1
     execute(
         paths,
@@ -250,7 +250,7 @@ def test_standalone_review_and_export_preserve_backup_counter(tmp_path):
 
     review_worker = PipelineWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=review_worker) as client:
-        run_translation(paths.book_path, client=client, no_review=False)
+        run_translation(paths.book_path, client=client, no_review=False, auto=True)
     assert len(review_worker.proofread_roots) == 1
     meta = read_row(paths, "book_meta")
     assert meta["chapters_since_backup"] == BACKUP_INTERVAL_CHAPTERS - 1
@@ -271,7 +271,7 @@ def test_overdue_backup_on_resume_runs_before_next_chapter_and_resets_counter(tm
     )
     worker = PipelineWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        result = run_translation(paths.book_path, client=client, no_review=True)
+        result = run_translation(paths.book_path, client=client, no_review=True, auto=True)
 
     assert result.chapters_translated == 1
     files = backup_files(paths)
@@ -308,6 +308,7 @@ def test_overdue_backup_failure_halts_before_translating_pending_chapter(tmp_pat
             client=client,
             no_review=True,
             verify_backup_fn=failing_verify,
+            auto=True,
         )
 
     assert caught.value.stage == "backup"
@@ -353,6 +354,7 @@ def test_backup_failure_after_chapter_halts_before_next_chapter(tmp_path):
             client=client,
             no_review=True,
             verify_backup_fn=failing_verify,
+            auto=True,
         )
 
     assert caught.value.stage == "backup"

@@ -356,7 +356,7 @@ def test_killed_writer_recovers_rollback_journal_and_resumes_cleanly(tmp_path):
 
     worker = PipelineWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
-        resumed = runner.run_translation(paths.book_path, client=client, no_review=True)
+        resumed = runner.run_translation(paths.book_path, client=client, no_review=True, auto=True)
 
     assert resumed.run_state == "idle"
     assert resumed.abrupt_stop_status is not None
@@ -447,6 +447,7 @@ def test_explicit_chapters_range_2_3_translates_only_range_and_warns_mid_book(tm
         result = runner.run_translation(
             paths.book_path,
             client=client,
+            auto=True,
             no_review=True,
             chapters_range="2-3",
         )
@@ -492,6 +493,7 @@ def test_explicit_chapters_range_1_2_replaces_saved_range_without_warning(tmp_pa
         result = runner.run_translation(
             paths.book_path,
             client=client,
+            auto=True,
             no_review=True,
             chapters_range="1-2",
         )
@@ -535,6 +537,7 @@ def test_bare_resume_after_completed_active_range_continues_remaining_chapters(t
         first = runner.run_translation(
             paths.book_path,
             client=client,
+            auto=True,
             no_review=True,
             chapters_range="1-2",
         )
@@ -551,6 +554,7 @@ def test_bare_resume_after_completed_active_range_continues_remaining_chapters(t
         second = runner.run_translation(
             paths.book_path,
             client=client,
+            auto=True,
             no_review=True,
         )
 
@@ -580,6 +584,7 @@ def test_settings_update_applies_only_to_unfinished_stages_without_replay(tmp_pa
         first = runner.run_translation(
             paths.book_path,
             client=client,
+            auto=True,
             no_review=True,
             chapters_range="1-2",
         )
@@ -605,6 +610,7 @@ def test_settings_update_applies_only_to_unfinished_stages_without_replay(tmp_pa
         second = runner.run_translation(
             paths.book_path,
             client=client,
+            auto=True,
             translation_model=new_draft,
             editor_model=new_editor,
             cheap_model=new_cheap,
@@ -634,6 +640,7 @@ def test_settings_update_applies_only_to_unfinished_stages_without_replay(tmp_pa
         third = runner.run_translation(
             paths.book_path,
             client=client,
+            auto=True,
         )
 
     assert third.run_state == "idle"
@@ -653,6 +660,7 @@ def test_settings_update_applies_only_to_unfinished_stages_without_replay(tmp_pa
         fourth = runner.run_translation(
             paths.book_path,
             client=client,
+            auto=True,
             translation_model=later_draft,
             no_review=True,
         )

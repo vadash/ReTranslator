@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import unicodedata
 from collections.abc import Sequence
@@ -64,6 +65,10 @@ class BookStatus:
     runner_lock_held: bool = False
     runner_status: lifecycle.RunnerStatus | None = None
     abrupt_stop_detected: bool = False
+    sample_status: str = "none"
+    sample_chapters: tuple[int, ...] = ()
+    sample_export_complete: bool = False
+    sample_bundle_paths: tuple[Path, Path, Path] | None = None
 
     def to_dict(self) -> dict[str, object]:
         result: dict[str, object] = {}
@@ -73,6 +78,10 @@ class BookStatus:
                 result[field.name] = str(value)
             elif isinstance(value, lifecycle.RunnerStatus):
                 result[field.name] = value.to_dict()
+            elif isinstance(value, tuple):
+                result[field.name] = [
+                    str(item) if isinstance(item, Path) else item for item in value
+                ]
             else:
                 result[field.name] = value
         return result
@@ -87,6 +96,22 @@ class BookStatus:
             f"Database: {self.db_path}",
             f"Run state: {self.run_state}",
             f"Active range: {self.active_range or '(all)'}",
+            (
+                f"Sample status: {self.sample_status}; "
+                f"Sample export complete: {'yes' if self.sample_export_complete else 'no'}"
+            ),
+            (
+                "Sample chapters: "
+                + (", ".join(str(num) for num in self.sample_chapters) or "(none)")
+            ),
+            (
+                "Sample bundle: "
+                + (
+                    "; ".join(str(path) for path in self.sample_bundle_paths)
+                    if self.sample_bundle_paths is not None
+                    else "(none)"
+                )
+            ),
             f"Target language: {self.target_lang}",
             (
                 "Translation: "
@@ -364,6 +389,22 @@ def _render_book_text(chapters: Sequence[tuple[str | None, str]]) -> str:
     return "\n\n".join(chunks) + "\n"
 
 
+def _parse_sample_chapters(raw: str | None) -> tuple[int, ...]:
+    if raw is None:
+        return ()
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return ()
+    if not isinstance(parsed, list):
+        return ()
+    return tuple(
+        item
+        for item in parsed
+        if isinstance(item, int) and not isinstance(item, bool) and item > 0
+    )
+
+
 def get_status(book_path: Path | str) -> BookStatus:
     paths = store.WorkspacePaths.for_book(book_path)
     _connect_and_check(paths)
@@ -375,7 +416,8 @@ def get_status(book_path: Path | str) -> BookStatus:
             "SELECT run_state, target_lang, translation_model, editor_model, "
             "cheap_model, content_version, published_version, overrides_sha256, "
             "quota_reset_at, last_error_stage, last_error_message, "
-            "last_error_log_path, active_range FROM book_meta WHERE id = 1"
+            "last_error_log_path, active_range, sample_status, sample_chapters_json, "
+            "sample_export_complete FROM book_meta WHERE id = 1"
         ).fetchone()
         if meta is None:
             raise ValueError("Book metadata row is missing; book is not prepared")
@@ -422,8 +464,25 @@ def get_status(book_path: Path | str) -> BookStatus:
         last_error_message,
         last_error_log_path,
         raw_active_range,
+        raw_sample_status,
+        raw_sample_chapters,
+        raw_sample_export_complete,
     ) = meta
     active_range = str(raw_active_range) if raw_active_range is not None else None
+    sample_status = str(raw_sample_status or "none")
+    sample_chapters = _parse_sample_chapters(
+        str(raw_sample_chapters) if raw_sample_chapters is not None else None
+    )
+    sample_export_complete = bool(raw_sample_export_complete)
+    sample_bundle_paths = (
+        (
+            paths.sample_original_path,
+            paths.sample_translation_path,
+            paths.sample_glossary_path,
+        )
+        if sample_status == "pending"
+        else None
+    )
     (
         total_chapters,
         translated_chapters,
@@ -476,6 +535,10 @@ def get_status(book_path: Path | str) -> BookStatus:
         runner_lock_held=runner_lock_held,
         runner_status=runner_status,
         abrupt_stop_detected=abrupt_stop_detected,
+        sample_status=sample_status,
+        sample_chapters=sample_chapters,
+        sample_export_complete=sample_export_complete,
+        sample_bundle_paths=sample_bundle_paths,
     )
 
 
