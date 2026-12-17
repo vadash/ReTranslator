@@ -858,3 +858,45 @@ def test_immediate_halts_persist_raw_worker_streams(tmp_path, returncode, stdout
     log = caught.value.log_path.read_bytes()
     assert stdout in log and stderr in log
     assert len(list((tmp_path / "logs").glob("worker-*.log"))) == 1
+
+
+def test_quota_retry_after_bare_seconds_parses_future_reset_at(tmp_path):
+    before = datetime.now(UTC)
+
+    def runner(argv, **kwargs):
+        return subprocess.CompletedProcess(
+            argv, 1, b"", b"HTTP 429 Too Many Requests\nRetry-After: 120"
+        )
+
+    with (
+        OmpClient(subprocess_runner=runner, logs_dir=tmp_path / "logs") as client,
+        pytest.raises(WorkerQuotaError) as caught,
+    ):
+        client.call_prose(
+            model_selector=SELECTOR, system_prompt_path=prompt_file(tmp_path), user_prompt="Source"
+        )
+    assert caught.value.reset_at is not None
+    assert (
+        before + timedelta(seconds=110) <= caught.value.reset_at <= before + timedelta(seconds=135)
+    )
+
+
+def test_assistant_prose_keywords_do_not_misclassify_exit_4_schema_error(tmp_path):
+    calls = []
+    stdout = prose_stream(text="The quota was exceeded and the forbidden gate stayed shut.")
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 4, stdout, b"")
+
+    with (
+        OmpClient(subprocess_runner=runner, logs_dir=tmp_path / "logs") as client,
+        pytest.raises(WorkerSchemaError),
+    ):
+        client.call_structured(
+            model_selector=SELECTOR,
+            system_prompt_path=prompt_file(tmp_path),
+            user_prompt="Source",
+            schema_model=AlignmentOut,
+        )
+    assert len(calls) == 3

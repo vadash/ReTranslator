@@ -11,8 +11,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Self
 
-_MAX_SLUG_LENGTH = 35
-_HASH_LENGTH = 10
+from retranslator.constants import RUNNER_SLUG_HASH_LENGTH, RUNNER_SLUG_MAX_LENGTH
+
 _SLUG_SEPARATORS = re.compile(r"[^a-z0-9]+")
 
 
@@ -23,13 +23,13 @@ def book_slug(book_path: Path | str) -> str:
     needs_hash = (
         not cleaned
         or not stem.isascii()
-        or len(stem) > _MAX_SLUG_LENGTH
-        or len(cleaned) > _MAX_SLUG_LENGTH
+        or len(stem) > RUNNER_SLUG_MAX_LENGTH
+        or len(cleaned) > RUNNER_SLUG_MAX_LENGTH
     )
     if not needs_hash:
         return cleaned
-    digest = hashlib.sha256(stem.encode("utf-8")).hexdigest()[:_HASH_LENGTH]
-    max_prefix = _MAX_SLUG_LENGTH - _HASH_LENGTH - 1
+    digest = hashlib.sha256(stem.encode("utf-8")).hexdigest()[:RUNNER_SLUG_HASH_LENGTH]
+    max_prefix = RUNNER_SLUG_MAX_LENGTH - RUNNER_SLUG_HASH_LENGTH - 1
     prefix = cleaned[:max_prefix].rstrip("-") if cleaned else "book"
     return f"{prefix}-{digest}"
 

@@ -227,8 +227,8 @@ _ISO_TIMESTAMP = re.compile(
     r"(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})\b"
 )
 _RELATIVE_RESET_TEXT = re.compile(
-    r"\b(?:retry[\s_-]*after|try\s+again\s+in)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*"
-    r"(s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)\b",
+    r"\b(?:retry[\s_-]*after|try\s+again\s+in)\s*[:=]?\s*(\d+(?:\.\d+)?)"
+    r"(?:\s*(s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?))?\b",
     re.IGNORECASE,
 )
 _DURATION_TEXT = re.compile(
@@ -326,12 +326,23 @@ def _parse_reset_at(
             return parsed
     for match in _RELATIVE_RESET_TEXT.finditer(diagnostic):
         number, unit = match.groups()
-        if number is None or unit is None:
+        if number is None:
             continue
-        seconds = float(number) * _unit_seconds(unit)
+        seconds = float(number) * (_unit_seconds(unit) if unit is not None else 1.0)
         if seconds > 0:
             return reference + timedelta(seconds=seconds)
     return None
+
+
+def _error_diagnostic(stderr: bytes, error_payloads: Sequence[object]) -> str:
+    parts = [stderr.decode("utf-8", errors="replace")]
+    for payload in error_payloads:
+        if isinstance(payload, Mapping):
+            sanitized = {k: v for k, v in payload.items() if k != "content"}
+            parts.append(json.dumps(sanitized))
+        else:
+            parts.append(json.dumps(payload))
+    return "\n".join(parts)
 
 
 def _auth_quota_error(diagnostic: str, payloads: Sequence[object]) -> WorkerError | None:
@@ -441,21 +452,14 @@ def _validated_stream(
         if stop_reason == "length":
             raise WorkerTruncationError("Worker output reached length limit")
         if stop_reason in {"error", "aborted"}:
-            diagnostic = (
-                stdout.decode("utf-8", errors="replace")
-                + "\n"
-                + stderr.decode("utf-8", errors="replace")
-            )
+            diagnostic = _error_diagnostic(stderr, error_payloads)
             classified = _auth_quota_error(diagnostic, error_payloads)
             if classified is not None:
                 raise classified
             if _TRANSIENT.search(diagnostic):
                 raise WorkerTransientError("Worker stopped after a transient service failure")
             raise WorkerStopError(f"Worker stopped with {stop_reason}")
-    diagnostic = stderr.decode("utf-8", errors="replace")
-    diagnostic += "\n" + "\n".join(json.dumps(event) for event in error_events)
-    if returncode != 0:
-        diagnostic += "\n" + stdout.decode("utf-8", errors="replace")
+    diagnostic = _error_diagnostic(stderr, error_events)
     if returncode != 0 or error_events:
         classified = _auth_quota_error(diagnostic, error_payloads)
         if classified is not None:
