@@ -261,6 +261,8 @@ def test_skill_documents_preparation_sample_and_halt_workflow():
     assert "sample show" in content
     assert "sample approve" in content
     assert "sample reject" in content
+    assert "sample_status` is `none`" in content
+    assert "foreground" in content.lower()
     assert "last_error_stage" in content
     assert "last_error_message" in content
     assert "last_error_log_path" in content

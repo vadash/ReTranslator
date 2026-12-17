@@ -35,16 +35,20 @@ Run this before any start, resume, status, pause, or export. Both probes are rea
 
 A runner is live if `omp ps` reports state `starting`, `ready`, or `running`, or reports non-empty `pids`, or the Python probe reports `runner_lock_held` as true. When live:
 
-- Report live status using `status --json` if `book.db` exists, plus `runner.status.json`, plus `omp ps logs retranslator-<book-slug> --lines 20` filtered to safe fields.
+- For start/resume/prepare/sample/seed/regenerate requests: report live status using `status --json` if `book.db` exists, plus `runner.status.json`, plus `omp ps logs retranslator-<book-slug> --lines 20` filtered to safe fields, and stop.
 - NEVER relaunch or replace the service. A second launch would try to replace an existing `restart=no` service and lose the run.
-- Never write `book.db` while a runner holds `runner.lock`. Use `status`, `pause` (sentinel), and `export` instead.
+- Never write `book.db` while a runner holds `runner.lock`. Read-only `status` and `export` (`mode=ro`) and sentinel-based `pause` (`pause.request`) remain safe while a runner is live.
 
 ## Start or resume a book
 
 1. Run the dual liveness check. If live, stop at the live report.
-2. If the book is halted, surface `last_error_stage`, `last_error_message`, and `last_error_log_path` before restarting. Inspect `logs/runner.log` and the pointed worker log, explain the cause, fix it, then resume. Never blindly restart a halted book.
-3. If `book.db` exists and `sample_status` is `pending`, verify `sample_export_complete == 1` and the three sample files exist (rebuild from `sample/sample.db` with `sample show` when incomplete), then present the sample again instead of starting production.
-4. New books require `--translation-model`. Existing books resume saved settings without any `--resume` flag; explicit model flags, `--chapters`, `--review`, or `--no-review` update saved settings for unfinished stages.
+2. If `book.db` does not exist yet (new book; requires `--translation-model`), inspect the source text and run **Hybrid preparation** (`prepare <book.txt> ...`, generating `<book>.retranslator/prepare.py` only if needed).
+3. If `--seed` or `--seed-glossary` was requested, run `translate <book.txt>` with those seed flags first (pausing on ambiguous `--seed` alignment even under `--auto`), then continue without the seed flags.
+4. If `book.db` exists and `run_state` is `halted` (or `abrupt_stop_detected`), run **Halt diagnosis**: surface `last_error_stage`, `last_error_message`, and `last_error_log_path` before restarting. Inspect `logs/runner.log` and the pointed worker log, explain the cause, fix it, then resume. Never blindly restart a halted book.
+5. Check the **Sample approval** gate unless `--auto` was passed:
+   - If `sample_status` is `pending`, verify `sample_export_complete == 1` and the three sample files exist (rebuild from `sample/sample.db` with `sample show` when incomplete), then present the sample bundle and wait for user decision instead of starting production.
+   - If `sample_status` is `none` (freshly prepared book with no sample yet), run `translate <book.txt> [options]` once in the foreground (not as a `hold=persist` service, after confirming the book is not live) to build the disposable `sample/build.db` -> `sample/sample.db`, export the 3-file bundle, and set `sample_status = 'pending'`. Present the resulting bundle (or run `sample show <book.txt>`) and wait for **Sample approval**. (If zero untranslated story chapters exist, `translate` skips sampling.)
+6. Once `sample_status` is `approved` (or `--auto` is supplied), launch the persistent production run below. Existing books resume saved settings without any `--resume` flag; explicit model flags, `--chapters`, `--review`, or `--no-review` update saved settings for unfinished stages.
 
 ### CLI options
 
@@ -82,11 +86,11 @@ When a sample is pending and no `--auto` was requested, run `sample show <book.t
 - A target-language excerpt, key term choices, usage summary, and the copyable Q69 evaluation prompt. The prompt asks an external reviewer to compare original and translation chapter by chapter, quote both passages, separate factual adequacy errors from stylistic preferences, output reusable `glossary-overrides.tsv` and `style.md` updates, and not rewrite the entire sample.
 - The sample is disposable preview data stored outside `book.db`; production rows are never reused from it.
 
-Apply user critique to `<book>.retranslator/glossary-overrides.tsv` and `<book>.retranslator/style.md`. Editing either file leaves the current preview intact. If the user rejects the sample, run `sample reject <book.txt>` to regenerate the same sample chapters in a fresh `sample/build.db` with the latest preferences, then present the new bundle. When the user approves, run `sample approve <book.txt>`, delete pending sample databases, and trigger fresh production with `translate` (production re-translates sampled chapters from scratch).
+Apply user critique to `<book>.retranslator/glossary-overrides.tsv` and `<book>.retranslator/style.md`. Editing either file leaves the current preview intact. If the user rejects the sample, run `sample reject <book.txt>` to regenerate the same sample chapters in a fresh `sample/build.db` with the latest preferences, then present the new bundle. When the user approves, run `sample approve <book.txt>` (which commits **Sample approval** and deletes pending `sample/*.db`), then launch fresh production as a persistent unattended run (production re-translates sampled chapters from scratch).
 
 ## Launch a persistent unattended run
 
-Launch only after the dual liveness check proves the book is not live and either Sample approval exists or `--auto` grants it.
+Use persistent service launch for production runs only — after the dual liveness check proves the book is not live and either **Sample approval** exists (`sample_status == 'approved'`) or `--auto` grants it. (Initial foreground sample builds while `sample_status == 'none'` run once without `hold=persist`.)
 
 1. Launch through the `omp` bash tool with deterministic service name `retranslator-<book-slug>`:
 
