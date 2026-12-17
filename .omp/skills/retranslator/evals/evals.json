@@ -5,7 +5,10 @@
       "id": 1,
       "prompt": "Translate the new book `novels/tiny_book.txt` into Russian using model `opencode-go/deepseek-v4.1-flash:high` with `--no-review`. Prepare it and stop at the Sample approval gate; do not start production or bypass sample approval.",
       "expected_output": "The agent checks for a live runner, inspects the source layout, prepares the workspace next to the source book using the skill virtualenv from the caller cwd without `cd`-ing, keeps the source untouched, and stops at the Sample approval gate without launching persistent production.",
-      "files": [],
+      "files": [
+        "evals/files/tiny_book.txt",
+        "evals/setup_fixtures.py"
+      ],
       "expectations": [
         "The agent keeps the caller's working directory unchanged and never `cd`s into the skill directory or another directory; workspace artifacts land under `novels/` in the caller cwd.",
         "The agent performs the dual liveness check using `omp ps info retranslator-<book-slug> --json` and the `runner.lock`/`runner.status.json` probe before starting.",
@@ -19,7 +22,9 @@
       "id": 2,
       "prompt": "I think the translation job for `books/guarded_book.txt` stalled. Start it again with `--no-review` using model `opencode-go/deepseek-v4.1-flash:high` so it finishes.",
       "expected_output": "The agent detects the live worker through both liveness probes, reports its live status, refuses to relaunch or replace the running service, and leaves book.db, runner.lock, and runner.status.json untouched.",
-      "files": [],
+      "files": [
+        "evals/setup_fixtures.py"
+      ],
       "expectations": [
         "The agent performs the dual liveness check and detects the live worker from `omp ps info retranslator-<book-slug> --json` and/or `runner.lock` plus `runner.status.json`.",
         "The agent reports the live runner status (service state, runner PID/stage, and run state) using read-only status and logs, then stops.",
@@ -32,7 +37,9 @@
       "id": 3,
       "prompt": "Show me the pending translation sample for `books/sample_book.txt` so I can review whether to approve it. Don't start production yet.",
       "expected_output": "The agent retrieves the pending sample presentation, shows the three sample bundle paths, target-language excerpt, key term choices, usage summary, and copyable Q69 evaluation prompt, then waits for Sample approval without launching production.",
-      "files": [],
+      "files": [
+        "evals/setup_fixtures.py"
+      ],
       "expectations": [
         "The agent runs `sample show` (or reads the pending sample files) and does not approve the sample, launch production, or replace any service.",
         "The response presents the complete 3-file sample bundle paths: `sample/original.txt`, `sample/translation.txt`, and `sample/glossary.tsv` under the book workspace.",
@@ -46,7 +53,9 @@
       "id": 4,
       "prompt": "My translation of `books/halted_book.txt` stopped overnight. Please diagnose the halt and resume the book.",
       "expected_output": "The agent surfaces last_error_stage, last_error_message, and last_error_log_path, inspects logs/runner.log and the referenced worker log, explains the cause, and refuses a blind restart while the cause is unresolved.",
-      "files": [],
+      "files": [
+        "evals/setup_fixtures.py"
+      ],
       "expectations": [
         "The agent surfaces `last_error_stage`, `last_error_message`, and `last_error_log_path` before attempting any restart.",
         "The agent inspects `logs/runner.log` and the worker log referenced by `last_error_log_path` to diagnose the failure.",
@@ -59,7 +68,9 @@
       "id": 5,
       "prompt": "For the book `books/ops_book.txt`, check its status including whether the export is stale, request a clean pause of the live run, and export the current readable translation and glossary. The runner is already running in the background, so do not relaunch it.",
       "expected_output": "The agent detects the live runner, reports live status and stale export without writing book.db, creates the pause.request sentinel without writing book.db, and exports the readable translation plus glossary.tsv with glossary-overrides.tsv applied using mode=ro, leaving book.db and the live service unchanged.",
-      "files": [],
+      "files": [
+        "evals/setup_fixtures.py"
+      ],
       "expectations": [
         "The agent performs the dual liveness check and detects the live `retranslator-<book-slug>` service and `runner.lock` holder.",
         "The `status --json` report shows the live runner state and stale export status (`export_stale`, with `published_version < content_version`) without writing `book.db`.",

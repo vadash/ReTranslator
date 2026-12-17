@@ -20,6 +20,8 @@ COMMAND_PATH = REPO_ROOT / ".omp" / "commands" / "retranslator.md"
 SKILL_PATH = SKILL_DIR / "SKILL.md"
 EVALS_PATH = SKILL_DIR / "evals" / "evals.json"
 TRIGGER_EVALS_PATH = SKILL_DIR / "evals" / "trigger_evals.json"
+SETUP_FIXTURES_PATH = SKILL_DIR / "evals" / "setup_fixtures.py"
+TINY_BOOK_PATH = SKILL_DIR / "evals" / "files" / "tiny_book.txt"
 
 REQUIRED_FLAGS = (
     "--translation-model",
@@ -94,6 +96,18 @@ def _clean_env() -> dict[str, str]:
     env = os.environ.copy()
     env.pop("PYTHONPATH", None)
     return env
+
+
+def _run_setup_fixtures(python: Path, cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(python), str(SETUP_FIXTURES_PATH), *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=_clean_env(),
+        check=False,
+    )
 
 
 def _run_venv(python: Path, cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -332,6 +346,139 @@ def test_evals_manifest_matches_schema_and_covers_manager_paths():
         "export",
     ):
         assert phrase in corpus, f"evals manifest missing required scenario coverage: {phrase}"
+
+
+def test_evals_manifest_declares_existing_input_files():
+    payload = json.loads(EVALS_PATH.read_text(encoding="utf-8"))
+    skill_root = SKILL_DIR.resolve()
+
+    assert len(payload["evals"]) >= 5
+    for item in payload["evals"]:
+        files = item["files"]
+        assert isinstance(files, list) and files, f"eval {item['id']} declares no input files"
+        for relative in files:
+            assert isinstance(relative, str) and relative
+            path = Path(relative)
+            assert not path.is_absolute(), f"eval {item['id']} lists absolute path {relative!r}"
+            resolved = (SKILL_DIR / path).resolve()
+            assert resolved.is_relative_to(skill_root), f"eval {item['id']} path escapes skill dir"
+            assert resolved.is_file(), f"eval {item['id']} lists missing file {relative!r}"
+
+
+def test_setup_fixtures_materializes_all_five_eval_workspaces(tmp_path):
+    python = _skill_python()
+    dest = tmp_path / "workspaces"
+
+    setup = _run_setup_fixtures(python, tmp_path, "--dest", str(dest))
+    assert setup.returncode == 0, setup.stderr
+
+    tiny = dest / "novels" / "tiny_book.txt"
+    assert tiny.is_file()
+    assert tiny.read_bytes() == TINY_BOOK_PATH.read_bytes()
+    assert len(tiny.read_text(encoding="utf-8").splitlines()) <= 15
+
+    guarded = dest / "books" / "guarded_book.txt"
+    guarded_workspace = dest / "books" / "guarded_book.retranslator"
+    assert guarded.is_file()
+    assert (guarded_workspace / "book.db").is_file()
+    guarded_status = _run_venv(python, dest, "status", "books/guarded_book.txt", "--json")
+    assert guarded_status.returncode == 0, guarded_status.stderr
+    guarded_payload = json.loads(guarded_status.stdout)
+    assert Path(guarded_payload["book_path"]) == guarded.resolve()
+    assert guarded_payload["total_chapters"] >= 2
+    assert guarded_payload["run_state"] == "running"
+    assert guarded_payload["export_stale"] is True
+
+    holder = subprocess.Popen(
+        [
+            str(python),
+            str(SETUP_FIXTURES_PATH),
+            "--hold-lock",
+            "books/guarded_book.txt",
+            "--chapter",
+            "2",
+            "--stage",
+            "draft",
+        ],
+        cwd=dest,
+        env=_clean_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    try:
+        lock_path = guarded_workspace / "runner.lock"
+        runner_status_path = guarded_workspace / "runner.status.json"
+        deadline = time.monotonic() + 20.0
+        while not (lifecycle.is_lock_held(lock_path) and runner_status_path.is_file()):
+            if holder.poll() is not None:
+                stdout, stderr = holder.communicate()
+                pytest.fail(f"hold-lock exited early: {stdout!r} {stderr!r}")
+            if time.monotonic() > deadline:
+                pytest.fail("timed out waiting for hold-lock fixture readiness")
+            time.sleep(0.05)
+
+        live_status = _run_venv(python, dest, "status", "books/guarded_book.txt", "--json")
+        assert live_status.returncode == 0, live_status.stderr
+        live_payload = json.loads(live_status.stdout)
+        assert live_payload["runner_lock_held"] is True
+        live_pid = live_payload["runner_status"]["pid"]
+        assert isinstance(live_pid, int) and live_pid > 0
+        assert live_payload["runner_status"]["chapter_num"] == 2
+        assert live_payload["runner_status"]["stage"] == "draft"
+        assert live_payload["runner_status"]["service_name"] == lifecycle.service_name_for_book(
+            guarded
+        )
+    finally:
+        holder.terminate()
+        try:
+            _stdout, stderr = holder.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            holder.kill()
+            _stdout, stderr = holder.communicate()
+
+    ready_lines = [line for line in stderr.splitlines() if line.startswith("retranslator ready:")]
+    assert ready_lines == [
+        f"retranslator ready: service={lifecycle.service_name_for_book(guarded)} pid={live_pid}"
+    ]
+
+    sample_show = _run_venv(python, dest, "sample", "show", "books/sample_book.txt")
+    assert sample_show.returncode == 0, sample_show.stderr
+    sample_workspace = (dest / "books" / "sample_book.retranslator").resolve()
+    for relative in ("sample/original.txt", "sample/translation.txt", "sample/glossary.tsv"):
+        assert str(sample_workspace / relative) in sample_show.stdout
+    assert "Evaluation prompt:" in sample_show.stdout
+    assert "Ты независимый рецензент литературного перевода" in sample_show.stdout
+    assert "glossary-overrides.tsv" in sample_show.stdout
+    assert "style.md" in sample_show.stdout
+
+    halted_status = _run_venv(python, dest, "status", "books/halted_book.txt", "--json")
+    assert halted_status.returncode == 0, halted_status.stderr
+    halted_payload = json.loads(halted_status.stdout)
+    halted_workspace = dest / "books" / "halted_book.retranslator"
+    assert halted_payload["run_state"] == "halted"
+    assert halted_payload["last_error_stage"] == "alignment"
+    assert halted_payload["last_error_message"]
+    assert halted_payload["last_error_log_path"]
+    assert Path(halted_payload["last_error_log_path"]).is_file()
+    assert (halted_workspace / "logs" / "runner.log").is_file()
+    assert "Structured alignment omitted source paragraph 2" in Path(
+        halted_payload["last_error_log_path"]
+    ).read_text(encoding="utf-8")
+
+    ops_status = _run_venv(python, dest, "status", "books/ops_book.txt", "--json")
+    assert ops_status.returncode == 0, ops_status.stderr
+    ops_payload = json.loads(ops_status.stdout)
+    assert ops_payload["export_stale"] is True
+    assert ops_payload["content_version"] == 2
+    assert ops_payload["published_version"] == 1
+    exported = _run_venv(python, dest, "export", "books/ops_book.txt")
+    assert exported.returncode == 0, exported.stderr
+    ops_workspace = dest / "books" / "ops_book.retranslator"
+    assert (dest / "books" / "ops_book.ru.txt").is_file()
+    glossary_text = (ops_workspace / "glossary.tsv").read_text(encoding="utf-8")
+    assert "Mira\tМира-исправленная" in glossary_text
 
 
 def test_trigger_evals_manifest_matches_schema_and_balance():
