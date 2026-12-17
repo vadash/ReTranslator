@@ -45,15 +45,45 @@ class BackupResult:
 class WorkspacePaths:
     book_path: Path
     workspace_dir: Path
+    db_path_override: Path | None = None
 
     @classmethod
     def for_book(cls, book_path: Path | str) -> "WorkspacePaths":
         resolved = Path(book_path).resolve()
         return cls(resolved, resolved.with_suffix(".retranslator"))
 
+    def with_db_path(self, db_path: Path) -> "WorkspacePaths":
+        return WorkspacePaths(self.book_path, self.workspace_dir, db_path)
+
     @property
     def db_path(self) -> Path:
+        if self.db_path_override is not None:
+            return self.db_path_override
         return self.workspace_dir / "book.db"
+
+    @property
+    def sample_dir(self) -> Path:
+        return self.workspace_dir / "sample"
+
+    @property
+    def sample_build_db(self) -> Path:
+        return self.sample_dir / "build.db"
+
+    @property
+    def sample_db(self) -> Path:
+        return self.sample_dir / "sample.db"
+
+    @property
+    def sample_original_path(self) -> Path:
+        return self.sample_dir / "original.txt"
+
+    @property
+    def sample_translation_path(self) -> Path:
+        return self.sample_dir / "translation.txt"
+
+    @property
+    def sample_glossary_path(self) -> Path:
+        return self.sample_dir / "glossary.tsv"
 
     @property
     def backups_dir(self) -> Path:

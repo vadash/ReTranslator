@@ -4,6 +4,7 @@ import os
 import shutil
 import sqlite3
 import statistics
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterable, Sequence
@@ -1475,6 +1476,7 @@ def translate_chapter(
     on_stage: Callable[[str], None] | None = None,
     pause_check: Callable[[], None] | None = None,
     now_fn: Callable[[], datetime] | None = None,
+    publish: bool = True,
 ) -> ChapterRunResult:
     if output_budget is not None and output_budget <= 0:
         raise ValueError("output_budget must be greater than zero")
@@ -1872,13 +1874,15 @@ def translate_chapter(
                 paragraph_count=len(final_paragraphs),
                 content_version=content_version,
             )
-            notify_status("publish")
-            published = publish_chapter(
-                paths,
-                log_context=log_context,
-                target_lang=target_lang,
-                content_version=content_version,
-            )
+            published = False
+            if publish:
+                notify_status("publish")
+                published = publish_chapter(
+                    paths,
+                    log_context=log_context,
+                    target_lang=target_lang,
+                    content_version=content_version,
+                )
             return ChapterRunResult(
                 chapter_num, heading, len(final_paragraphs), published, diagnostic
             )
@@ -2224,16 +2228,111 @@ def translate_chapter(
         paragraph_count=len(final_paragraphs),
         content_version=content_version,
     )
-    notify_status("publish")
-    published = publish_chapter(
-        paths,
-        log_context=log_context,
-        target_lang=target_lang,
-        content_version=content_version,
-    )
+    published = False
+    if publish:
+        notify_status("publish")
+        published = publish_chapter(
+            paths,
+            log_context=log_context,
+            target_lang=target_lang,
+            content_version=content_version,
+        )
     return ChapterRunResult(
         chapter_num, revised_heading, len(final_paragraphs), published, diagnostic
     )
+
+
+def run_sample_chapters_in_db(
+    paths: store.WorkspacePaths,
+    sample_db_path: Path,
+    chapter_nums: Sequence[int],
+    *,
+    worker_runner: Callable[..., subprocess.CompletedProcess[bytes]] | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+) -> None:
+    sample_db_path = Path(sample_db_path)
+    if not sample_db_path.is_file():
+        raise FileNotFoundError(f"Sample database not found: {sample_db_path}")
+    with closing(store.open_readonly(sample_db_path)) as conn, store.read_transaction(conn):
+        meta = conn.execute(
+            "SELECT translation_model, editor_model, cheap_model, target_lang, "
+            "no_review, output_budget, editor_input_budget, active_range "
+            "FROM book_meta WHERE id = 1"
+        ).fetchone()
+    if meta is None:
+        raise ValueError("Book metadata row is missing; sample database is not prepared")
+    translation_model = meta[0]
+    if not translation_model:
+        raise ValueError("Sample translation requires a translation model in book_meta")
+    editor_model = meta[1] or translation_model
+    cheap_model = meta[2] or editor_model
+    target_lang = meta[3] or "ru"
+    no_review = bool(meta[4])
+    output_budget = (
+        int(meta[5]) if meta[5] is not None else DEFAULT_OUTPUT_BUDGET_TOKENS
+    )
+    editor_input_budget = (
+        int(meta[6]) if meta[6] is not None else EDITOR_INPUT_BUDGET_TOKENS
+    )
+    active_range = str(meta[7]) if meta[7] is not None else None
+    execution_paths = paths.with_db_path(sample_db_path)
+    effective_now = now_fn or default_now
+    started_at = effective_now().isoformat()
+
+    def heartbeat(stage: str, chapter_num: int | None) -> None:
+        lifecycle.write_runner_status(
+            paths.status_path,
+            lifecycle.RunnerStatus(
+                pid=os.getpid(),
+                service_name=lifecycle.service_name_for_book(paths.book_path),
+                chapter_num=chapter_num,
+                stage=stage,
+                started_at=started_at,
+                updated_at=effective_now().isoformat(),
+            ),
+        )
+
+    heartbeat("sample", chapter_nums[0] if chapter_nums else None)
+    with OmpClient(
+        logs_dir=paths.logs_dir,
+        omp_exe=shutil.which("omp") or "omp",
+        subprocess_runner=worker_runner or subprocess.run,
+    ) as client:
+        for chapter_num in chapter_nums:
+            log_context = ChapterLogContext(paths, chapter_num, active_range, effective_now)
+            log_context.log(
+                stage="sample",
+                outcome="started",
+                message=(
+                    f"sample chapter {chapter_num}: translating inside {sample_db_path}"
+                ),
+                sample_db_path=str(sample_db_path),
+            )
+            heartbeat("sample", chapter_num)
+            translate_chapter(
+                execution_paths,
+                chapter_num=chapter_num,
+                client=client,
+                translation_model=str(translation_model),
+                editor_model=str(editor_model),
+                cheap_model=str(cheap_model),
+                target_lang=str(target_lang),
+                no_review=no_review,
+                output_budget=output_budget,
+                editor_input_budget=editor_input_budget,
+                on_stage=lambda stage, current=chapter_num: heartbeat(stage, current),
+                now_fn=effective_now,
+                publish=False,
+            )
+            log_context.log(
+                stage="sample",
+                outcome="completed",
+                message=(
+                    f"sample chapter {chapter_num}: completed inside {sample_db_path}"
+                ),
+                sample_db_path=str(sample_db_path),
+            )
+    heartbeat("sample_completed", None)
 
 
 def _catch_up_publication(
