@@ -123,6 +123,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Chapter or inclusive chapter range to translate (for example 5 or 101-150).",
     )
     translate.add_argument(
+        "--regenerate",
+        action="store_true",
+        help="Re-translate selected generated chapters (requires --chapters).",
+    )
+    translate.add_argument(
         "--seed",
         default=None,
         metavar="FILE",
@@ -201,6 +206,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(prepare_summary.format_summary())
             return 0
         if args.command == "translate":
+            if args.regenerate:
+                if args.seed is not None or args.seed_glossary is not None:
+                    raise ValueError(
+                        "--regenerate cannot be combined with --seed or --seed-glossary"
+                    )
+                if args.chapters is None:
+                    raise ValueError("--regenerate requires --chapters <range>")
             if args.seed_glossary is not None or args.seed is not None:
                 if args.seed_glossary is not None:
                     glossary_result = seed_glossary(args.book, args.seed_glossary)
@@ -230,6 +242,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     parse_token_budget(args.editor_input) if args.editor_input is not None else None
                 ),
                 chapters_range=args.chapters,
+                regenerate=args.regenerate,
             )
             print(run_summary.format_summary())
             return 0

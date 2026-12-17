@@ -2287,7 +2287,10 @@ def _run_locked(
     chapters_range: tuple[int, int] | None = None,
     backup_interval: int = BACKUP_INTERVAL_CHAPTERS,
     verify_backup_fn: Callable[[sqlite3.Connection], None] | None = None,
+    regenerate: bool = False,
 ) -> RunSummary:
+    if regenerate and chapters_range is None:
+        raise ValueError("--regenerate requires --chapters <range>")
     lifecycle_obj: _RunLifecycle | None = None
     results: list[ChapterRunResult] = []
     published_catchup = False
@@ -2300,6 +2303,8 @@ def _run_locked(
         except export.OverridesValidationError as exc:
             _log_override_pause(paths, chapter_num=None, exc=exc)
             raise
+        if regenerate and not paths.db_path.is_file():
+            raise ValueError("Cannot regenerate an unprepared book; prepare it first")
         if not paths.db_path.is_file():
             if not translation_model:
                 raise ValueError("New books require --translation-model")
@@ -2516,13 +2521,78 @@ def _run_locked(
                     output_budget=output_budget,
                 )
             lifecycle_obj.check_pause()
-            _maybe_run_scheduled_backup(
-                paths,
-                lifecycle_obj,
-                backup_interval=backup_interval,
-                now_fn=now_fn,
-                verify_backup_fn=verify_backup_fn,
-            )
+            if regenerate:
+                assert chapters_range is not None
+                range_start, range_end = chapters_range
+                _run_pre_operation_backup(
+                    paths,
+                    lifecycle_obj,
+                    now_fn=now_fn,
+                    verify_backup_fn=verify_backup_fn,
+                    reset_counter=False,
+                )
+                with (
+                    closing(store.open_writer(paths.db_path)) as conn,
+                    store.write_transaction(conn),
+                ):
+                    marked = conn.execute(
+                        "UPDATE chapters SET needs_regen = 1 "
+                        "WHERE chapter_num BETWEEN ? AND ? AND origin != 'seed'",
+                        (range_start, range_end),
+                    ).rowcount
+                    skipped_row = conn.execute(
+                        "SELECT COUNT(*) FROM chapters "
+                        "WHERE chapter_num BETWEEN ? AND ? AND origin = 'seed'",
+                        (range_start, range_end),
+                    ).fetchone()
+                skipped = int(skipped_row[0]) if skipped_row is not None else 0
+                lifecycle_obj.log(
+                    stage="regenerate",
+                    outcome="marked",
+                    message=(
+                        f"marked {marked} generated chapter(s) for regeneration in range "
+                        f"{format_chapter_range(range_start, range_end)}; "
+                        f"skipped {skipped} seeded chapter(s)"
+                    ),
+                    marked_count=marked,
+                    skipped_seed_count=skipped,
+                )
+                with (
+                    closing(store.open_readonly(paths.db_path)) as conn,
+                    store.read_transaction(conn),
+                ):
+                    if no_review:
+                        pending = [
+                            row[0]
+                            for row in conn.execute(
+                                "SELECT chapter_num FROM chapters WHERE origin != 'seed' "
+                                "AND chapter_num BETWEEN ? AND ? "
+                                "AND (translation_status = 'pending' OR needs_regen = 1) "
+                                "ORDER BY chapter_num",
+                                (range_start, range_end),
+                            )
+                        ]
+                    else:
+                        pending = [
+                            row[0]
+                            for row in conn.execute(
+                                "SELECT chapter_num FROM chapters WHERE origin != 'seed' "
+                                "AND chapter_num BETWEEN ? AND ? "
+                                "AND (translation_status = 'pending' OR needs_regen = 1 "
+                                "OR (translation_status = 'translated' AND needs_regen = 0 "
+                                "AND proofread_status = 'pending')) ORDER BY chapter_num",
+                                (range_start, range_end),
+                            )
+                        ]
+                lifecycle_obj.chapter_num = pending[0] if pending else None
+            else:
+                _maybe_run_scheduled_backup(
+                    paths,
+                    lifecycle_obj,
+                    backup_interval=backup_interval,
+                    now_fn=now_fn,
+                    verify_backup_fn=verify_backup_fn,
+                )
             published_catchup = _catch_up_publication(paths, lifecycle_obj, target_lang=target_lang)
             owned_client = (
                 OmpClient(logs_dir=paths.logs_dir, omp_exe=shutil.which("omp") or "omp")
@@ -2639,6 +2709,7 @@ def run_translation(
     chapters_range: str | None = None,
     backup_interval: int = BACKUP_INTERVAL_CHAPTERS,
     verify_backup_fn: Callable[[sqlite3.Connection], None] | None = None,
+    regenerate: bool = False,
 ) -> RunSummary:
     if input_budget is not None and input_budget <= 0:
         raise ValueError("input_budget must be greater than zero")
@@ -2650,10 +2721,14 @@ def run_translation(
         raise ValueError("repair_input_budget must be greater than zero")
     if isinstance(backup_interval, bool) or backup_interval <= 0:
         raise ValueError("backup_interval must be greater than zero")
+    if regenerate and chapters_range is None:
+        raise ValueError("--regenerate requires --chapters <range>")
     parsed_chapters_range = (
         parse_chapter_range(chapters_range) if chapters_range is not None else None
     )
     paths = store.WorkspacePaths.for_book(book_path)
+    if regenerate and not paths.db_path.is_file():
+        raise ValueError("Cannot regenerate an unprepared book; prepare it first")
     if not paths.db_path.is_file() and not translation_model:
         raise ValueError("New books require --translation-model")
     effective_now = now_fn or _default_now
@@ -2679,4 +2754,5 @@ def run_translation(
             chapters_range=parsed_chapters_range,
             backup_interval=backup_interval,
             verify_backup_fn=verify_backup_fn,
+            regenerate=regenerate,
         )
