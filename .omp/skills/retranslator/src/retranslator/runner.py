@@ -1,15 +1,21 @@
 import json
 import logging
+import os
 import shutil
 import sqlite3
 import statistics
+import sys
+import time
 from collections.abc import Callable, Sequence
 from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
-from retranslator import context, continuity, export, glossary, repair, store
+from pydantic import BaseModel
+
+from retranslator import context, continuity, export, glossary, lifecycle, repair, store
 from retranslator.alignment import (
     AlignmentInvariantError,
     SectionAlignmentSlice,
@@ -28,6 +34,7 @@ from retranslator.constants import (
     DRAFT_PRECEDING_PARAGRAPHS,
     EDITOR_INPUT_BUDGET_TOKENS,
     MAX_STRUCTURAL_ATTEMPTS,
+    PAUSE_POLL_INTERVAL_SECONDS,
     REPAIR_MODEL_INPUT_BUDGET_TOKENS,
 )
 from retranslator.continuity import AdvisoryConflictItem, AdvisoryReviewItem
@@ -36,7 +43,14 @@ from retranslator.memory import (
     SectionMemorySlice,
     extract_chapter_memory,
 )
-from retranslator.omp_client import OmpClient, WorkerError, WorkerTruncationError
+from retranslator.omp_client import (
+    OmpClient,
+    ProseResult,
+    StructuredResult,
+    WorkerError,
+    WorkerQuotaError,
+    WorkerTruncationError,
+)
 from retranslator.prepare import prepare_book
 from retranslator.proofreading import (
     ProofreadFormatError,
@@ -95,6 +109,8 @@ class RunSummary:
     txt_path: Path | None
     glossary_path: Path | None
     diagnostics_logged: int
+    run_state: str = "idle"
+    abrupt_stop_status: lifecycle.RunnerStatus | None = None
 
     def format_summary(self) -> str:
         lines = [
@@ -106,6 +122,9 @@ class RunSummary:
         else:
             lines.append("Not published; committed work remains in book.db.")
         return "\n".join(lines)
+
+
+RunResult = RunSummary
 
 
 def compute_char_ratio(
@@ -189,11 +208,16 @@ class _EditSection:
     attempts: int = 0
 
 
+def _default_now() -> datetime:
+    return datetime.now(UTC)
+
+
 @dataclass(frozen=True, slots=True)
 class _ChapterLogContext:
     paths: store.WorkspacePaths
     chapter_num: int | None
     active_range: str | None
+    now_fn: Callable[[], datetime] = _default_now
 
     def log(
         self,
@@ -203,17 +227,21 @@ class _ChapterLogContext:
         message: str,
         reason: str | None = None,
         attempt: int | None = None,
+        reset_at: str | None = None,
+        output_path: str | None = None,
         **details: object,
     ) -> None:
         record = {
-            "timestamp": datetime.now(UTC).isoformat(),
-            "book_slug": self.paths.book_path.stem,
+            "timestamp": self.now_fn().isoformat(),
+            "book_slug": lifecycle.book_slug(self.paths.book_path),
             "active_range": self.active_range,
             "chapter_num": self.chapter_num,
             "stage": stage,
             "outcome": outcome,
             "attempt": attempt,
             "reason": reason,
+            "reset_at": reset_at,
+            "output_path": output_path,
             "message": message,
             **details,
         }
@@ -244,6 +272,36 @@ def _log_override_pause(
     )
 
 
+def _report_sqlite_failure(
+    paths: store.WorkspacePaths,
+    exc: sqlite3.Error,
+    *,
+    chapter_num: int | None,
+    active_range: str | None,
+    stage: str,
+    attempt_halt: bool,
+) -> None:
+    if attempt_halt:
+        try:
+            with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
+                conn.execute(
+                    "UPDATE book_meta SET run_state = 'halted', last_error_stage = ?, "
+                    "last_error_message = ?, last_error_log_path = NULL WHERE id = 1",
+                    (stage, f"SQLite failure: {exc}"),
+                )
+        except sqlite3.Error:
+            pass
+    message = f"SQLite failure at {paths.db_path} during {stage}: {exc}"
+    _ChapterLogContext(paths, chapter_num, active_range).log(
+        stage=stage,
+        outcome="sqlite_error",
+        reason=str(exc),
+        message=message,
+    )
+    logger.error(message)
+    print(f"error: {message}", file=sys.stderr)
+
+
 def _halt_chapter(
     log_context: _ChapterLogContext,
     paths: store.WorkspacePaths,
@@ -259,11 +317,257 @@ def _halt_chapter(
         message=f"chapter {log_context.chapter_num}: halted at stage {stage}: {exc}",
         error_log_path=str(log_path) if log_path is not None else None,
     )
-    with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
-        conn.execute(
-            "UPDATE book_meta SET run_state = 'halted', last_error_stage = ?, "
-            "last_error_message = ?, last_error_log_path = ? WHERE id = 1",
-            (stage, str(exc), str(log_path) if log_path is not None else None),
+    try:
+        with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
+            conn.execute(
+                "UPDATE book_meta SET run_state = 'halted', last_error_stage = ?, "
+                "last_error_message = ?, last_error_log_path = ? WHERE id = 1",
+                (stage, str(exc), str(log_path) if log_path is not None else None),
+            )
+    except sqlite3.Error as db_exc:
+        _report_sqlite_failure(
+            paths,
+            db_exc,
+            chapter_num=log_context.chapter_num,
+            active_range=log_context.active_range,
+            stage=stage,
+            attempt_halt=False,
+        )
+
+
+class _PauseRequested(Exception):
+    pass
+
+
+_UNSET = object()
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _parse_quota_timestamp(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    normalized = raw.strip()
+    if normalized.endswith(("Z", "z")):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    return _as_utc(parsed)
+
+
+class _RunLifecycle:
+    def __init__(
+        self,
+        paths: store.WorkspacePaths,
+        *,
+        now_fn: Callable[[], datetime],
+        sleep_fn: Callable[[float], None],
+        pause_poll_interval: float,
+        active_range: str | None,
+    ) -> None:
+        self.paths = paths
+        self.now_fn = now_fn
+        self.sleep_fn = sleep_fn
+        self.pause_poll_interval = pause_poll_interval
+        self.active_range = active_range
+        self.pid = os.getpid()
+        self.service_name = lifecycle.service_name_for_book(paths.book_path)
+        self.started_at = now_fn().isoformat()
+        self.chapter_num: int | None = None
+        self.stage = "starting"
+
+    def _write_status(self, stage: str) -> None:
+        status = lifecycle.RunnerStatus(
+            pid=self.pid,
+            service_name=self.service_name,
+            chapter_num=self.chapter_num,
+            stage=stage,
+            started_at=self.started_at,
+            updated_at=self.now_fn().isoformat(),
+        )
+        lifecycle.write_runner_status(self.paths.status_path, status)
+        self.stage = stage
+
+    def log(
+        self,
+        *,
+        stage: str,
+        outcome: str,
+        message: str,
+        reason: str | None = None,
+        attempt: int | None = None,
+        reset_at: str | None = None,
+        output_path: str | None = None,
+        chapter_num: int | None | object = _UNSET,
+        **details: object,
+    ) -> None:
+        context_chapter = self.chapter_num if chapter_num is _UNSET else chapter_num
+        _ChapterLogContext(
+            self.paths,
+            cast(int | None, context_chapter),
+            self.active_range,
+            self.now_fn,
+        ).log(
+            stage=stage,
+            outcome=outcome,
+            message=message,
+            reason=reason,
+            attempt=attempt,
+            reset_at=reset_at,
+            output_path=output_path,
+            **details,
+        )
+
+    def transition(self, stage: str) -> None:
+        self._write_status(stage)
+        self.log(stage=stage, outcome="started", message=f"stage {stage}")
+
+    def on_stage(self, stage: str) -> None:
+        self.transition(stage)
+
+    def paused(self, reason: str) -> None:
+        with closing(store.open_writer(self.paths.db_path)) as conn, store.write_transaction(conn):
+            conn.execute(
+                "UPDATE book_meta SET run_state = 'paused', quota_reset_at = NULL WHERE id = 1"
+            )
+        lifecycle.clear_pause_request(self.paths.pause_request_path)
+        self._write_status("paused")
+        self.log(
+            stage="paused",
+            outcome="paused",
+            reason=reason,
+            message=f"runner paused: {reason}",
+        )
+        raise _PauseRequested()
+
+    def check_pause(self, reason: str = "pause requested") -> None:
+        if lifecycle.has_pause_request(self.paths.pause_request_path):
+            self.paused(reason)
+
+    def wait_for_quota(
+        self,
+        reset_at: datetime,
+        *,
+        reason: str,
+        quota_stage: str,
+        commit_waiting: bool,
+        commit_resume: bool,
+    ) -> None:
+        reset_at = _as_utc(reset_at)
+        reset_iso = reset_at.isoformat()
+        resume_stage = self.stage
+        if commit_waiting:
+            with closing(store.open_writer(self.paths.db_path)) as conn, store.write_transaction(
+                conn
+            ):
+                conn.execute(
+                    "UPDATE book_meta SET run_state = 'waiting_quota', quota_reset_at = ? "
+                    "WHERE id = 1",
+                    (reset_iso,),
+                )
+        self._write_status("waiting_quota")
+        self.log(
+            stage="waiting_quota",
+            outcome="waiting_quota",
+            reason=reason,
+            reset_at=reset_iso,
+            message=f"quota cooldown until {reset_iso}",
+            quota_stage=quota_stage,
+        )
+        while True:
+            self.check_pause("pause requested during quota cooldown")
+            current = _as_utc(self.now_fn())
+            if current >= reset_at:
+                break
+            remaining = (reset_at - current).total_seconds()
+            sleep_for = min(self.pause_poll_interval, remaining)
+            if sleep_for <= 0:
+                break
+            self.sleep_fn(sleep_for)
+        if commit_resume:
+            with closing(store.open_writer(self.paths.db_path)) as conn, store.write_transaction(
+                conn
+            ):
+                conn.execute(
+                    "UPDATE book_meta SET run_state = 'running', quota_reset_at = NULL WHERE id = 1"
+                )
+        self._write_status(resume_stage)
+        self.log(
+            stage=quota_stage,
+            outcome="quota_resume",
+            reason=reason,
+            reset_at=reset_iso,
+            message=f"quota reset reached at {reset_iso}; resuming",
+        )
+
+    def handle_quota(self, exc: WorkerQuotaError) -> None:
+        now = _as_utc(self.now_fn())
+        reset_at = _as_utc(exc.reset_at) if exc.reset_at is not None else None
+        quota_stage = exc.stage or self.stage
+        if reset_at is None or reset_at <= now:
+            self.paused("quota without reliable reset time")
+            return
+        self.wait_for_quota(
+            reset_at,
+            reason=str(exc),
+            quota_stage=quota_stage,
+            commit_waiting=True,
+            commit_resume=True,
+        )
+
+
+class _LifecycleClient:
+    def __init__(self, inner: OmpClient, run_lifecycle: _RunLifecycle) -> None:
+        self._inner = inner
+        self._lifecycle = run_lifecycle
+
+    def _with_quota[T](self, call: Callable[[], T]) -> T:
+        while True:
+            try:
+                return call()
+            except WorkerQuotaError as exc:
+                self._lifecycle.handle_quota(exc)
+
+    def call_prose(
+        self,
+        *,
+        model_selector: str,
+        system_prompt_path: Path,
+        user_prompt: str,
+        stage: str = "draft",
+    ) -> ProseResult:
+        return self._with_quota(
+            lambda: self._inner.call_prose(
+                model_selector=model_selector,
+                system_prompt_path=system_prompt_path,
+                user_prompt=user_prompt,
+                stage=stage,
+            )
+        )
+
+    def call_structured[T: BaseModel](
+        self,
+        *,
+        model_selector: str,
+        system_prompt_path: Path,
+        user_prompt: str,
+        schema_model: type[T],
+        stage: str = "align",
+    ) -> StructuredResult[T]:
+        return self._with_quota(
+            lambda: self._inner.call_structured(
+                model_selector=model_selector,
+                system_prompt_path=system_prompt_path,
+                user_prompt=user_prompt,
+                schema_model=schema_model,
+                stage=stage,
+            )
         )
 
 
@@ -275,20 +579,23 @@ def _publish_chapter(
     content_version: int,
 ) -> bool:
     overrides_hash = store.compute_overrides_sha256(paths.overrides_path)
+    output_path = paths.output_txt_path(target_lang)
     try:
         export.export_book(paths.book_path)
     except OSError as exc:
         logger.warning(
             "Export skipped for locked or unwritable output %s (stale published_version): %s",
-            paths.output_txt_path(target_lang),
+            output_path,
             exc,
         )
         log_context.log(
-            stage="export",
+            stage="publish",
             outcome="stale_output",
             reason=str(exc),
+            output_path=str(output_path),
             message=(
-                f"chapter {log_context.chapter_num}: export skipped for locked or unwritable output"
+                f"chapter {log_context.chapter_num}: export skipped for locked or unwritable "
+                f"output path {output_path}: {exc}"
             ),
         )
         return False
@@ -298,11 +605,12 @@ def _publish_chapter(
             (content_version, overrides_hash),
         )
     log_context.log(
-        stage="export",
+        stage="publish",
         outcome="published",
+        output_path=str(output_path),
         message=(
             f"chapter {log_context.chapter_num}: published output "
-            f"(published_version={content_version})"
+            f"(published_version={content_version}, path={output_path})"
         ),
         published_version=content_version,
     )
@@ -878,6 +1186,9 @@ def translate_chapter(
     alignment_input_budget: int = CHEAP_MODEL_INPUT_BUDGET_TOKENS,
     memory_input_budget: int = CHEAP_MODEL_INPUT_BUDGET_TOKENS,
     repair_input_budget: int = REPAIR_MODEL_INPUT_BUDGET_TOKENS,
+    on_stage: Callable[[str], None] | None = None,
+    pause_check: Callable[[], None] | None = None,
+    now_fn: Callable[[], datetime] | None = None,
 ) -> ChapterRunResult:
     if output_budget is not None and output_budget <= 0:
         raise ValueError("output_budget must be greater than zero")
@@ -950,12 +1261,20 @@ def translate_chapter(
         raise ValueError("output_budget must be greater than zero")
     if editor_input_budget <= 0:
         raise ValueError("editor_input_budget must be greater than zero")
-    log_context = _ChapterLogContext(paths, chapter_num, active_range)
+    log_context = _ChapterLogContext(paths, chapter_num, active_range, now_fn or _default_now)
     stage = "draft"
+    last_status_stage = ""
+
+    def notify_status(next_status: str) -> None:
+        nonlocal last_status_stage
+        if on_stage is not None and next_status != last_status_stage:
+            last_status_stage = next_status
+            on_stage(next_status)
 
     def update_stage(next_stage: str) -> None:
         nonlocal stage
         stage = next_stage
+        notify_status(next_stage)
 
     def log_alignment_fallback(fallback: OverflowFallbackResult[AlignmentOut]) -> None:
         log_context.log(
@@ -1024,6 +1343,7 @@ def translate_chapter(
             paragraph_count=len(draft_paragraphs),
         )
     else:
+        notify_status("draft")
         decision = None
         if sections is not None:
             parts = [list(part) for part in sections]
@@ -1090,6 +1410,7 @@ def translate_chapter(
                     section = live_sections[index]
                     if section.draft is None:
                         stage = "draft"
+                        notify_status("draft")
                         try:
                             drafted = _draft_section_with_retries(
                                 log_context=log_context,
@@ -1133,6 +1454,7 @@ def translate_chapter(
                     assembled.extend(section.draft)
                     index += 1
                 stage = "alignment"
+                notify_status("draft_alignment")
                 log_context.log(
                     stage="alignment",
                     outcome="started",
@@ -1171,6 +1493,7 @@ def translate_chapter(
                     break
             if no_review:
                 stage = "memory"
+                notify_status("memory")
                 log_context.log(
                     stage="memory",
                     outcome="started",
@@ -1222,6 +1545,7 @@ def translate_chapter(
             final_paragraphs = list(post_repair.target_paragraphs)
             final_prose_json = json.dumps(final_paragraphs, ensure_ascii=False)
             final_alignment_json = post_repair.alignment.model_dump_json()
+            notify_status("tx2_commit")
             with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
                 _write_draft_checkpoint(
                     conn,
@@ -1254,6 +1578,7 @@ def translate_chapter(
                 paragraph_count=len(final_paragraphs),
                 content_version=content_version,
             )
+            notify_status("publish")
             published = _publish_chapter(
                 paths,
                 log_context=log_context,
@@ -1291,9 +1616,15 @@ def translate_chapter(
             paragraph_count=len(assembled),
             content_version=content_version,
         )
+        notify_status("tx1_commit")
+        if pause_check is not None:
+            pause_check()
         draft_paragraphs = list(assembled)
         draft_alignment = alignment
 
+    notify_status("proofread")
+    if skip_draft and pause_check is not None:
+        pause_check()
     edit_decision = None
     if edit_sectioner is not None:
         edit_parts = [list(part) for part in edit_sectioner(source)]
@@ -1461,6 +1792,7 @@ def translate_chapter(
                 assembled_revised.extend(edit_section.prose)
                 index += 1
             stage = "alignment"
+            notify_status("revision_alignment")
             log_context.log(
                 stage="alignment",
                 outcome="started",
@@ -1499,6 +1831,7 @@ def translate_chapter(
             else:
                 break
         stage = "memory"
+        notify_status("memory")
         log_context.log(
             stage="memory",
             outcome="started",
@@ -1548,6 +1881,7 @@ def translate_chapter(
     final_paragraphs = list(post_repair.target_paragraphs)
     revised_prose_json = json.dumps(final_paragraphs, ensure_ascii=False)
     revised_alignment_json = post_repair.alignment.model_dump_json()
+    notify_status("tx2_commit")
     with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
         diagnostic, content_version = _finalize_chapter_commit(
             conn,
@@ -1588,6 +1922,7 @@ def translate_chapter(
         paragraph_count=len(final_paragraphs),
         content_version=content_version,
     )
+    notify_status("publish")
     published = _publish_chapter(
         paths,
         log_context=log_context,
@@ -1597,6 +1932,302 @@ def translate_chapter(
     return ChapterRunResult(
         chapter_num, revised_heading, len(final_paragraphs), published, diagnostic
     )
+
+
+def _catch_up_publication(
+    paths: store.WorkspacePaths,
+    run_lifecycle: _RunLifecycle,
+    *,
+    target_lang: str,
+) -> bool:
+    with closing(store.open_readonly(paths.db_path)) as conn, store.read_transaction(conn):
+        row = conn.execute(
+            "SELECT content_version, published_version, overrides_sha256 "
+            "FROM book_meta WHERE id = 1"
+        ).fetchone()
+    if row is None:
+        return False
+    content_version, published_version, overrides_sha256 = row
+    if content_version <= 0:
+        return False
+    disk_overrides_sha256 = store.compute_overrides_sha256(paths.overrides_path)
+    if published_version >= content_version and overrides_sha256 == disk_overrides_sha256:
+        return False
+    run_lifecycle.transition("publish")
+    log_context = _ChapterLogContext(
+        paths,
+        run_lifecycle.chapter_num,
+        run_lifecycle.active_range,
+        run_lifecycle.now_fn,
+    )
+    return _publish_chapter(
+        paths,
+        log_context=log_context,
+        target_lang=target_lang,
+        content_version=content_version,
+    )
+
+
+def _run_locked(
+    paths: store.WorkspacePaths,
+    *,
+    translation_model: str | None,
+    editor_model: str | None,
+    cheap_model: str | None,
+    target_lang: str | None,
+    no_review: bool | None,
+    client: OmpClient | None,
+    sectioner: Callable[[Sequence[SourceParagraph]], Sequence[Sequence[SourceParagraph]]] | None,
+    edit_sectioner: (
+        Callable[[Sequence[SourceParagraph]], Sequence[Sequence[SourceParagraph]]] | None
+    ),
+    input_budget: int | None,
+    output_budget: int | None,
+    editor_input_budget: int | None,
+    repair_input_budget: int,
+    now_fn: Callable[[], datetime],
+    sleep_fn: Callable[[float], None],
+    pause_poll_interval: float,
+) -> RunSummary:
+    lifecycle_obj: _RunLifecycle | None = None
+    results: list[ChapterRunResult] = []
+    published_catchup = False
+    abrupt_status: lifecycle.RunnerStatus | None = None
+    try:
+        try:
+            glossary.load_user_overlays(paths)
+        except export.OverridesValidationError as exc:
+            _log_override_pause(paths, chapter_num=None, exc=exc)
+            raise
+        if not paths.db_path.is_file():
+            if not translation_model:
+                raise ValueError("New books require --translation-model")
+            prepare_book(
+                paths.book_path,
+                translation_model=translation_model,
+                editor_model=editor_model,
+                cheap_model=cheap_model,
+                target_lang=target_lang or "ru",
+                no_review=bool(no_review),
+                input_budget=(
+                    input_budget if input_budget is not None else DEFAULT_INPUT_BUDGET_TOKENS
+                ),
+                output_budget=(
+                    output_budget if output_budget is not None else DEFAULT_OUTPUT_BUDGET_TOKENS
+                ),
+                editor_input_budget=(
+                    editor_input_budget
+                    if editor_input_budget is not None
+                    else EDITOR_INPUT_BUDGET_TOKENS
+                ),
+            )
+        journal_path = paths.db_path.with_name(paths.db_path.name + "-journal")
+        if journal_path.exists():
+            with closing(store.open_writer(paths.db_path)):
+                pass
+        with closing(store.open_readonly(paths.db_path)) as conn, store.read_transaction(conn):
+            meta = conn.execute(
+                "SELECT translation_model, cheap_model, target_lang, no_review, "
+                "input_budget, output_budget, editor_model, editor_input_budget, "
+                "active_range, run_state, quota_reset_at, content_version, "
+                "published_version, overrides_sha256 FROM book_meta WHERE id = 1"
+            ).fetchone()
+            if meta is None:
+                raise ValueError("Book metadata row is missing; book is not prepared")
+            translation_model = translation_model or meta[0]
+            editor_model = editor_model or meta[6] or translation_model
+            cheap_model = cheap_model or meta[1] or editor_model
+            target_lang = target_lang if target_lang is not None else (meta[2] or "ru")
+            no_review = bool(meta[3]) if no_review is None else no_review
+            input_budget = (
+                input_budget
+                if input_budget is not None
+                else (meta[4] if meta[4] is not None else DEFAULT_INPUT_BUDGET_TOKENS)
+            )
+            output_budget = (
+                output_budget
+                if output_budget is not None
+                else (meta[5] if meta[5] is not None else DEFAULT_OUTPUT_BUDGET_TOKENS)
+            )
+            editor_input_budget = (
+                editor_input_budget
+                if editor_input_budget is not None
+                else (meta[7] if meta[7] is not None else EDITOR_INPUT_BUDGET_TOKENS)
+            )
+            active_range = str(meta[8]) if meta[8] is not None else None
+            prior_run_state = str(meta[9] or "idle")
+            prior_quota_reset = meta[10]
+            if no_review:
+                pending = [
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT chapter_num FROM chapters WHERE origin != 'seed' "
+                        "AND (translation_status = 'pending' OR needs_regen = 1) "
+                        "ORDER BY chapter_num"
+                    )
+                ]
+            else:
+                pending = [
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT chapter_num FROM chapters WHERE origin != 'seed' "
+                        "AND (translation_status = 'pending' OR needs_regen = 1 "
+                        "OR (translation_status = 'translated' AND needs_regen = 0 "
+                        "AND proofread_status = 'pending')) ORDER BY chapter_num"
+                    )
+                ]
+        if not translation_model:
+            raise ValueError("Translation requires --translation-model")
+        lifecycle_obj = _RunLifecycle(
+            paths,
+            now_fn=now_fn,
+            sleep_fn=sleep_fn,
+            pause_poll_interval=pause_poll_interval,
+            active_range=active_range,
+        )
+        lifecycle_obj.chapter_num = pending[0] if pending else None
+        prior_status = lifecycle.read_runner_status(paths.status_path)
+        if prior_run_state == "running":
+            abrupt_status = prior_status
+            abrupt_chapter = (
+                prior_status.chapter_num
+                if prior_status is not None and prior_status.chapter_num is not None
+                else lifecycle_obj.chapter_num
+            )
+            lifecycle_obj.log(
+                stage="starting",
+                outcome="abrupt_stop_detected",
+                reason="run_state was running while runner.lock was unlocked",
+                message="detected abrupt stop of a previous runner",
+                chapter_num=abrupt_chapter,
+                prior_pid=prior_status.pid if prior_status is not None else None,
+                prior_chapter_num=prior_status.chapter_num if prior_status is not None else None,
+                prior_stage=prior_status.stage if prior_status is not None else None,
+            )
+        try:
+            lifecycle_obj.transition("starting")
+            if prior_run_state == "waiting_quota":
+                persisted_reset = _parse_quota_timestamp(
+                    str(prior_quota_reset) if prior_quota_reset is not None else None
+                )
+                if persisted_reset is not None and persisted_reset > _as_utc(now_fn()):
+                    lifecycle_obj.wait_for_quota(
+                        persisted_reset,
+                        reason="persisted quota cooldown",
+                        quota_stage=lifecycle_obj.stage,
+                        commit_waiting=False,
+                        commit_resume=True,
+                    )
+            with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
+                conn.execute(
+                    "UPDATE book_meta SET translation_model = ?, editor_model = ?, "
+                    "cheap_model = ?, target_lang = ?, no_review = ?, run_state = 'running', "
+                    "quota_reset_at = NULL WHERE id = 1",
+                    (
+                        translation_model,
+                        editor_model,
+                        cheap_model,
+                        target_lang,
+                        int(no_review),
+                    ),
+                )
+                store.update_book_budgets(
+                    conn,
+                    input_budget=input_budget,
+                    editor_input_budget=editor_input_budget,
+                    output_budget=output_budget,
+                )
+            lifecycle_obj.check_pause()
+            published_catchup = _catch_up_publication(
+                paths, lifecycle_obj, target_lang=target_lang
+            )
+            owned_client = (
+                OmpClient(logs_dir=paths.logs_dir, omp_exe=shutil.which("omp") or "omp")
+                if client is None
+                else nullcontext(client)
+            )
+            with owned_client as active_client:
+                lifecycle_client = cast(
+                    OmpClient, _LifecycleClient(active_client, lifecycle_obj)
+                )
+                for chapter_num in pending:
+                    lifecycle_obj.chapter_num = chapter_num
+                    lifecycle_obj.check_pause()
+                    sections = None
+                    if sectioner is not None:
+                        with (
+                            closing(store.open_readonly(paths.db_path)) as conn,
+                            store.read_transaction(conn),
+                        ):
+                            source = _load_source_paragraphs(conn, chapter_num)
+                        sections = sectioner(source)
+                    results.append(
+                        translate_chapter(
+                            paths,
+                            chapter_num=chapter_num,
+                            client=lifecycle_client,
+                            translation_model=translation_model,
+                            editor_model=editor_model,
+                            cheap_model=cheap_model,
+                            target_lang=target_lang,
+                            no_review=no_review,
+                            sections=sections,
+                            edit_sectioner=edit_sectioner,
+                            output_budget=output_budget,
+                            editor_input_budget=editor_input_budget,
+                            repair_input_budget=repair_input_budget,
+                            on_stage=lifecycle_obj.on_stage,
+                            pause_check=lifecycle_obj.check_pause,
+                            now_fn=now_fn,
+                        )
+                    )
+                    lifecycle_obj.check_pause()
+            with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
+                conn.execute(
+                    "UPDATE book_meta SET run_state = 'idle', quota_reset_at = NULL WHERE id = 1"
+                )
+            lifecycle_obj.transition("idle")
+            published = results[-1].published if results else published_catchup
+            return RunSummary(
+                paths.book_path,
+                len(results),
+                published,
+                paths.output_txt_path(target_lang) if published else None,
+                paths.glossary_path if published else None,
+                sum(result.diagnostic is not None for result in results),
+                run_state="idle",
+                abrupt_stop_status=abrupt_status,
+            )
+        except _PauseRequested:
+            published = results[-1].published if results else published_catchup
+            return RunSummary(
+                paths.book_path,
+                len(results),
+                published,
+                paths.output_txt_path(target_lang) if published else None,
+                paths.glossary_path if published else None,
+                sum(result.diagnostic is not None for result in results),
+                run_state="paused",
+                abrupt_stop_status=abrupt_status,
+            )
+        except RunnerHaltError:
+            lifecycle_obj._write_status("halted")
+            raise
+    except sqlite3.Error as exc:
+        if lifecycle_obj is not None:
+            try:
+                lifecycle_obj._write_status("halted")
+            except OSError:
+                pass
+        _report_sqlite_failure(
+            paths,
+            exc,
+            chapter_num=lifecycle_obj.chapter_num if lifecycle_obj is not None else None,
+            active_range=lifecycle_obj.active_range if lifecycle_obj is not None else None,
+            stage=lifecycle_obj.stage if lifecycle_obj is not None else "startup",
+            attempt_halt=True,
+        )
+        raise
 
 
 def run_translation(
@@ -1616,6 +2247,9 @@ def run_translation(
     output_budget: int | None = None,
     editor_input_budget: int | None = None,
     repair_input_budget: int = REPAIR_MODEL_INPUT_BUDGET_TOKENS,
+    now_fn: Callable[[], datetime] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    pause_poll_interval: float = PAUSE_POLL_INTERVAL_SECONDS,
 ) -> RunSummary:
     if input_budget is not None and input_budget <= 0:
         raise ValueError("input_budget must be greater than zero")
@@ -1626,141 +2260,26 @@ def run_translation(
     if repair_input_budget <= 0:
         raise ValueError("repair_input_budget must be greater than zero")
     paths = store.WorkspacePaths.for_book(book_path)
-    try:
-        glossary.load_user_overlays(paths)
-    except export.OverridesValidationError as exc:
-        _log_override_pause(paths, chapter_num=None, exc=exc)
-        raise
-    if not paths.db_path.is_file():
-        if not translation_model:
-            raise ValueError("New books require --translation-model")
-        prepare_book(
-            paths.book_path,
+    if not paths.db_path.is_file() and not translation_model:
+        raise ValueError("New books require --translation-model")
+    effective_now = now_fn or _default_now
+    effective_sleep = sleep_fn or time.sleep
+    with lifecycle.RunnerLock(paths.lock_path, paths.status_path):
+        return _run_locked(
+            paths,
             translation_model=translation_model,
             editor_model=editor_model,
             cheap_model=cheap_model,
-            target_lang=target_lang or "ru",
-            no_review=bool(no_review),
-            input_budget=(
-                input_budget if input_budget is not None else DEFAULT_INPUT_BUDGET_TOKENS
-            ),
-            output_budget=(
-                output_budget if output_budget is not None else DEFAULT_OUTPUT_BUDGET_TOKENS
-            ),
-            editor_input_budget=(
-                editor_input_budget
-                if editor_input_budget is not None
-                else EDITOR_INPUT_BUDGET_TOKENS
-            ),
-        )
-    with closing(store.open_readonly(paths.db_path)) as conn, store.read_transaction(conn):
-        meta = conn.execute(
-            "SELECT translation_model, cheap_model, target_lang, no_review, "
-            "input_budget, output_budget, editor_model, editor_input_budget "
-            "FROM book_meta WHERE id = 1"
-        ).fetchone()
-        if meta is None:
-            raise ValueError("Book metadata row is missing; book is not prepared")
-        translation_model = translation_model or meta[0]
-        editor_model = editor_model or meta[6] or translation_model
-        cheap_model = cheap_model or meta[1] or editor_model
-        target_lang = target_lang if target_lang is not None else (meta[2] or "ru")
-        no_review = bool(meta[3]) if no_review is None else no_review
-        input_budget = (
-            input_budget
-            if input_budget is not None
-            else (meta[4] if meta[4] is not None else DEFAULT_INPUT_BUDGET_TOKENS)
-        )
-        output_budget = (
-            output_budget
-            if output_budget is not None
-            else (meta[5] if meta[5] is not None else DEFAULT_OUTPUT_BUDGET_TOKENS)
-        )
-        editor_input_budget = (
-            editor_input_budget
-            if editor_input_budget is not None
-            else (meta[7] if meta[7] is not None else EDITOR_INPUT_BUDGET_TOKENS)
-        )
-        if no_review:
-            pending = [
-                row[0]
-                for row in conn.execute(
-                    "SELECT chapter_num FROM chapters WHERE origin != 'seed' "
-                    "AND (translation_status = 'pending' OR needs_regen = 1) "
-                    "ORDER BY chapter_num"
-                )
-            ]
-        else:
-            pending = [
-                row[0]
-                for row in conn.execute(
-                    "SELECT chapter_num FROM chapters WHERE origin != 'seed' "
-                    "AND (translation_status = 'pending' OR needs_regen = 1 "
-                    "OR (translation_status = 'translated' AND needs_regen = 0 "
-                    "AND proofread_status = 'pending')) ORDER BY chapter_num"
-                )
-            ]
-    if not translation_model:
-        raise ValueError("Translation requires --translation-model")
-    with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
-        conn.execute(
-            "UPDATE book_meta SET translation_model = ?, editor_model = ?, cheap_model = ?, "
-            "target_lang = ?, no_review = ?, run_state = 'running' WHERE id = 1",
-            (
-                translation_model,
-                editor_model,
-                cheap_model,
-                target_lang,
-                int(no_review),
-            ),
-        )
-        store.update_book_budgets(
-            conn,
+            target_lang=target_lang,
+            no_review=no_review,
+            client=client,
+            sectioner=sectioner,
+            edit_sectioner=edit_sectioner,
             input_budget=input_budget,
-            editor_input_budget=editor_input_budget,
             output_budget=output_budget,
+            editor_input_budget=editor_input_budget,
+            repair_input_budget=repair_input_budget,
+            now_fn=effective_now,
+            sleep_fn=effective_sleep,
+            pause_poll_interval=pause_poll_interval,
         )
-    results: list[ChapterRunResult] = []
-    owned_client = (
-        OmpClient(logs_dir=paths.logs_dir, omp_exe=shutil.which("omp") or "omp")
-        if client is None
-        else nullcontext(client)
-    )
-    with owned_client as active_client:
-        for chapter_num in pending:
-            sections = None
-            if sectioner is not None:
-                with (
-                    closing(store.open_readonly(paths.db_path)) as conn,
-                    store.read_transaction(conn),
-                ):
-                    source = _load_source_paragraphs(conn, chapter_num)
-                sections = sectioner(source)
-            results.append(
-                translate_chapter(
-                    paths,
-                    chapter_num=chapter_num,
-                    client=active_client,
-                    translation_model=translation_model,
-                    editor_model=editor_model,
-                    cheap_model=cheap_model,
-                    target_lang=target_lang,
-                    no_review=no_review,
-                    sections=sections,
-                    edit_sectioner=edit_sectioner,
-                    output_budget=output_budget,
-                    editor_input_budget=editor_input_budget,
-                    repair_input_budget=repair_input_budget,
-                )
-            )
-    with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
-        conn.execute("UPDATE book_meta SET run_state = 'idle' WHERE id = 1")
-    published = bool(results) and results[-1].published
-    return RunSummary(
-        paths.book_path,
-        len(results),
-        published,
-        paths.output_txt_path(target_lang) if published else None,
-        paths.glossary_path if published else None,
-        sum(result.diagnostic is not None for result in results),
-    )
