@@ -20,7 +20,7 @@ The slash command file is `.omp/commands/retranslator.md`; it forwards `$ARGUMEN
 
 ## Invocation and working directory
 
-- `<SKILL_DIR>` is the directory containing this `SKILL.md`; in this repository it is `.omp/skills/retranslator`.
+- `<SKILL_DIR>` is the absolute path of the directory containing this `SKILL.md` (resolve it to an absolute path before running any command; never use a repository-relative path). In this repository it is `<repo_root>\.omp\skills\retranslator`, where `<repo_root>` is the absolute repository root.
 - Use the absolute interpreter `"<SKILL_DIR>\.venv\Scripts\python.exe"` on Windows (POSIX fallback: `"<SKILL_DIR>/.venv/bin/python"`) and invoke it with `-m retranslator`.
 - If `.venv` is absent, sync dependencies once with `uv sync --project "<SKILL_DIR>" --locked --no-dev`. Never resolve or install dependencies during a run.
 - Never `cd` into `<SKILL_DIR>` or any other directory. Run the absolute interpreter from the caller's current working directory so relative book paths, workspaces, and outputs resolve against the caller's cwd. Example: `"<SKILL_DIR>\.venv\Scripts\python.exe" -m retranslator status "books/novel.txt" --json`.
