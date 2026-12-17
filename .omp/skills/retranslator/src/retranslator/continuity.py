@@ -250,11 +250,7 @@ def load_eligible_evidence(
         key = _normalize(record.source)
         if not key:
             continue
-        known_before = (
-            record.origin == "seed"
-            or record.origin_chapter_num is None
-            or record.origin_chapter_num < chapter_num
-        )
+        known_before = record.origin_chapter_num is None or record.origin_chapter_num < chapter_num
         if not known_before:
             continue
         terms_by_key[key] = EligibleTerm(

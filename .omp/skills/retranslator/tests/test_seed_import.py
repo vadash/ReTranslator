@@ -11,7 +11,7 @@ from _proofread_harness import (
     read_row,
 )
 
-from retranslator import export, lifecycle, runner, store
+from retranslator import context, export, lifecycle, runner, store
 from retranslator.__main__ import main
 from retranslator.omp_client import OmpClient
 from retranslator.prepare import prepare_book
@@ -743,3 +743,63 @@ def test_parse_seed_chapters_preserves_headings_and_prose_verbatim():
         (2, "Глава 1. Начало", "chapter", ("Первый абзац.", "Второй абзац.")),
         (3, "Глава 2. Продолжение", "chapter", ("Третий абзац.",)),
     ]
+
+
+def test_seeded_chapter_memory_obeys_strict_less_than_n_cutoff(tmp_path):
+    book, paths = _prepare_book(tmp_path)
+    tsv = tmp_path / "seed-glossary.tsv"
+    tsv.write_text("林恩\tЛинн\tcharacter\tглоссарий\n", encoding="utf-8")
+    seed_glossary(book, tsv)
+
+    seed_file = _write_seed(
+        tmp_path,
+        _seed_chapters_text([(SEED_HEADING_2, SEED_PARAGRAPHS_2)]),
+        name="chapter2_only.ru.txt",
+    )
+    worker = PipelineWorker(
+        paths,
+        memory_responder=lambda _prompt: empty_memory(
+            summary_l0="Вторая глава о башне.",
+            terms=[
+                {
+                    "source": "石塔",
+                    "target": "Каменная башня",
+                    "type": "place",
+                    "notes": "секрет второй главы",
+                }
+            ],
+            chapter_entities=["石塔"],
+        ),
+    )
+    with OmpClient(subprocess_runner=worker, logs_dir=paths.logs_dir) as client:
+        seed_chapters(book, seed_file, cheap_model=CHEAP_MODEL, client=client)
+
+    with closing(store.open_readonly(paths.db_path)) as conn, store.read_transaction(conn):
+        ch1_ctx = context.build_chapter_context(
+            conn,
+            chapter_num=1,
+            source_text="林恩走进石塔。",
+            overrides=[],
+            style_text="",
+        )
+        ch3_ctx = context.build_chapter_context(
+            conn,
+            chapter_num=3,
+            source_text="林恩走进石塔。",
+            overrides=[],
+            style_text="",
+        )
+        ch1_hints, _ = runner._load_memory_glossary_hints(conn, chapter_num=1)
+        ch3_hints, _ = runner._load_memory_glossary_hints(conn, chapter_num=3)
+
+    # Book-wide --seed-glossary term (origin_chapter_num IS NULL) is known in Ch 1.
+    ch1_by_source = {entry.source: entry for entry in ch1_ctx.glossary_entries}
+    assert ch1_by_source["林恩"].notes == "глоссарий"
+    assert ("林恩", "Линн", "character") in ch1_hints
+    # Chapter-2 seeded memory (origin_chapter_num = 2) must NOT leak notes/hints into Ch 1.
+    assert ch1_by_source["石塔"].notes is None
+    assert ("石塔", "Каменная башня", "place") not in ch1_hints
+    # Chapter 3 strictly after Ch 2 sees Ch 2's seeded memory normally.
+    ch3_by_source = {entry.source: entry for entry in ch3_ctx.glossary_entries}
+    assert ch3_by_source["石塔"].notes == "секрет второй главы"
+    assert ("石塔", "Каменная башня", "place") in ch3_hints

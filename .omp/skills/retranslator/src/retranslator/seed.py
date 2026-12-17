@@ -639,6 +639,46 @@ def _load_prepared_chapter_refs(
     return refs, meta_row
 
 
+def _take_seed_backup(
+    paths: store.WorkspacePaths,
+    *,
+    log_context: runner._ChapterLogContext,
+    operation: str,
+    now_fn: Callable[[], datetime],
+    verify_backup_fn: Callable[[sqlite3.Connection], None] | None,
+    reset_counter: bool,
+) -> store.BackupResult:
+    try:
+        backup = store.create_verified_backup(paths, now_fn=now_fn, verify_fn=verify_backup_fn)
+    except store.BackupError as exc:
+        log_context.log(
+            stage="backup",
+            outcome="halted",
+            reason=str(exc),
+            message=f"{operation} backup failed: {exc}",
+        )
+        runner._persist_halt_state(
+            paths,
+            stage="backup",
+            message=str(exc),
+            log_path=None,
+            chapter_num=None,
+            active_range=None,
+        )
+        raise runner.RunnerHaltError(str(exc), stage="backup") from exc
+    if reset_counter:
+        with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
+            store.reset_backup_counter(conn)
+    log_context.log(
+        stage="backup",
+        outcome="completed",
+        message=f"verified backup created: {backup.backup_path}",
+        backup_path=str(backup.backup_path),
+        pruned_count=len(backup.pruned_paths),
+    )
+    return backup
+
+
 def seed_glossary(
     book_path: Path | str,
     glossary_path: Path | str,
@@ -666,26 +706,14 @@ def seed_glossary(
                 error_line=exc.line_num,
             )
             raise
-        try:
-            backup = store.create_verified_backup(
-                paths, now_fn=effective_now, verify_fn=verify_backup_fn
-            )
-        except store.BackupError as exc:
-            log_context.log(
-                stage="backup",
-                outcome="halted",
-                reason=str(exc),
-                message=f"seed glossary backup failed: {exc}",
-            )
-            runner._persist_halt_state(
-                paths,
-                stage="backup",
-                message=str(exc),
-                log_path=None,
-                chapter_num=None,
-                active_range=None,
-            )
-            raise runner.RunnerHaltError(str(exc), stage="backup") from exc
+        backup = _take_seed_backup(
+            paths,
+            log_context=log_context,
+            operation="seed glossary",
+            now_fn=effective_now,
+            verify_backup_fn=verify_backup_fn,
+            reset_counter=False,
+        )
         imported_count = 0
         updated_count = 0
         with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
@@ -793,34 +821,13 @@ def seed_chapters(
         resolved_target_lang = (
             target_lang or (str(meta_target_lang) if meta_target_lang else None) or "ru"
         )
-        try:
-            backup = store.create_verified_backup(
-                paths, now_fn=effective_now, verify_fn=verify_backup_fn
-            )
-        except store.BackupError as exc:
-            log_context.log(
-                stage="backup",
-                outcome="halted",
-                reason=str(exc),
-                message=f"seed backup failed: {exc}",
-            )
-            runner._persist_halt_state(
-                paths,
-                stage="backup",
-                message=str(exc),
-                log_path=None,
-                chapter_num=None,
-                active_range=None,
-            )
-            raise runner.RunnerHaltError(str(exc), stage="backup") from exc
-        with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
-            store.reset_backup_counter(conn)
-        log_context.log(
-            stage="backup",
-            outcome="completed",
-            message=f"verified backup created: {backup.backup_path}",
-            backup_path=str(backup.backup_path),
-            pruned_count=len(backup.pruned_paths),
+        backup = _take_seed_backup(
+            paths,
+            log_context=log_context,
+            operation="seed",
+            now_fn=effective_now,
+            verify_backup_fn=verify_backup_fn,
+            reset_counter=True,
         )
         seeded: list[int] = []
         skipped: list[int] = []

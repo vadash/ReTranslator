@@ -496,13 +496,14 @@ def export_book(book_path: Path | str) -> ExportResult:
             "WHERE final_prose IS NOT NULL ORDER BY chapter_num"
         ).fetchall()
         overrides = load_glossary_overrides(paths.overrides_path)
+        glossary_rows = _read_effective_glossary(conn, overrides)
 
     txt_path = paths.output_txt_path(target_lang)
     atomic_write_text(txt_path, _render_book_text(chapters))
-    glossary_path, glossary_entry_count = export_glossary(paths, overrides=overrides)
+    atomic_write_text(paths.glossary_path, _render_glossary_text(glossary_rows))
     return ExportResult(
         txt_path=txt_path,
-        glossary_path=glossary_path,
+        glossary_path=paths.glossary_path,
         chapter_count=len(chapters),
-        glossary_entry_count=glossary_entry_count,
+        glossary_entry_count=len(glossary_rows),
     )

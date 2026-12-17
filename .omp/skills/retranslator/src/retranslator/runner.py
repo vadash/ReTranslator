@@ -903,7 +903,7 @@ def _load_memory_glossary_hints(
         (str(source), str(target), str(entity_type))
         for source, target, entity_type in conn.execute(
             "SELECT source, target, type FROM glossary "
-            "WHERE origin = 'seed' OR origin_chapter_num IS NULL OR origin_chapter_num < ? "
+            "WHERE origin_chapter_num IS NULL OR origin_chapter_num < ? "
             "ORDER BY entity_id",
             (chapter_num,),
         )

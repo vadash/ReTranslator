@@ -425,8 +425,7 @@ def _build_glossary_lane(
                     emitted_entity_ids.add(glossary_row.entity_id)
                 continue
             if glossary_row is None or not (
-                glossary_row.origin == "seed"
-                or glossary_row.origin_chapter_num is None
+                glossary_row.origin_chapter_num is None
                 or glossary_row.origin_chapter_num < chapter_num
                 or glossary_row.entity_id in active_before
             ):
@@ -448,8 +447,7 @@ def _build_glossary_lane(
 
         if glossary_row is not None:
             known_before = (
-                glossary_row.origin == "seed"
-                or glossary_row.origin_chapter_num is None
+                glossary_row.origin_chapter_num is None
                 or glossary_row.origin_chapter_num < chapter_num
                 or glossary_row.entity_id in active_before
             )
