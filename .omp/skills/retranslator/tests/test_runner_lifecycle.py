@@ -54,6 +54,7 @@ class QuotaOnceClient:
         self.fail_calls = fail_calls
         self.prose_calls: list[tuple[str, str]] = []
         self.structured_calls: list[tuple[str, str]] = []
+        self.on_retry = None
 
     def call_prose(self, *, model_selector, system_prompt_path, user_prompt, stage="draft"):
         self.prose_calls.append((stage, model_selector))

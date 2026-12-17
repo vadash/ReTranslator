@@ -6,7 +6,7 @@ import sqlite3
 import statistics
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -422,6 +422,12 @@ def _report_sqlite_failure(
     print(f"error: {message}", file=sys.stderr)
 
 
+def _structural_attempts(attempt_counts: Iterable[int], exc: BaseException) -> int | None:
+    if isinstance(exc, WorkerError):
+        return None
+    return max(attempt_counts, default=0) or None
+
+
 def _halt_chapter(
     log_context: _ChapterLogContext,
     paths: store.WorkspacePaths,
@@ -431,12 +437,8 @@ def _halt_chapter(
     attempts: int | None = None,
 ) -> None:
     log_path = exc.log_path if isinstance(exc, WorkerError) else None
-    resolved_attempts = (
-        attempts
-        if attempts is not None
-        else (exc.attempts if isinstance(exc, WorkerError) else None)
-    )
-    attempts = resolved_attempts
+    if attempts is None and isinstance(exc, WorkerError):
+        attempts = exc.attempts
     log_context.log(
         stage=stage,
         outcome="halted",
@@ -665,7 +667,7 @@ class _LifecycleClient:
         )
 
     def _with_quota[T](self, call: Callable[[], T]) -> T:
-        previous_on_retry = getattr(self._inner, "on_retry", None)
+        previous_on_retry = self._inner.on_retry
         self._inner.on_retry = self._on_worker_retry
         try:
             while True:
@@ -1717,13 +1719,12 @@ def translate_chapter(
                     on_overflow_fallback=log_memory_fallback,
                 )
         except (WorkerError, AlignmentInvariantError, DraftFormatError) as exc:
-            structural_attempts = (
-                max((section.attempts for section in live_sections), default=0) or None
-                if not isinstance(exc, WorkerError)
-                else None
-            )
             _halt_chapter(
-                log_context, paths, stage=stage, exc=exc, attempts=structural_attempts
+                log_context,
+                paths,
+                stage=stage,
+                exc=exc,
+                attempts=_structural_attempts((s.attempts for s in live_sections), exc),
             )
             raise RunnerHaltError(
                 str(exc),
@@ -2064,12 +2065,13 @@ def translate_chapter(
             on_overflow_fallback=log_memory_fallback,
         )
     except (WorkerError, AlignmentInvariantError, ProofreadFormatError) as exc:
-        structural_attempts = (
-            max((edit_section.attempts for edit_section in edit_sections), default=0) or None
-            if not isinstance(exc, WorkerError)
-            else None
+        _halt_chapter(
+            log_context,
+            paths,
+            stage=stage,
+            exc=exc,
+            attempts=_structural_attempts((s.attempts for s in edit_sections), exc),
         )
-        _halt_chapter(log_context, paths, stage=stage, exc=exc, attempts=structural_attempts)
         raise RunnerHaltError(
             str(exc),
             stage=stage,
