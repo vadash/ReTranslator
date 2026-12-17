@@ -494,7 +494,7 @@ subprocess.run(
 - **Mandatory independent completion predicate ([Check worker completion and structured output in omp](https://github.com/vadash/ReTranslator/issues/11#issuecomment-7709153996)):** Exit code `0` alone does **not** prove success (HY4 returned truncated 16k-token output with `stopReason: "length"` and exit `0`). Accept a worker call **only** when **all** checks pass:
   1. Non-blank input was sent and stdout parses as a well-formed NDJSON event stream.
   2. Subprocess exit code `== 0`.
-  3. Exactly one terminal `agent_end` (`isTerminal: true`) appears in the stream.
+  3. Exactly one final terminal `agent_end` (`isTerminal: true`) appears at the end of the stream. For **strict structured calls** only, an earlier terminal `agent_end` may appear when `omp` injects an idle-reminder continuation: it must be followed by a fresh `agent_start`, and the stream must still end with one final terminal `agent_end` and the single accepted final `yield` in check 7. Prose calls remain strictly single-terminal.
   4. Every completed assistant message reports the exact requested `provider` and base `model`, with zero `retry_fallback_*` or `model_changed` events (halt immediately on mismatch or fallback).
   5. No assistant message has `stopReason` in `{"length", "error", "aborted"}`.
   6. **Prose calls** (drafting, independent revision): non-empty final assistant text ending with `stopReason == "stop"`, followed by source alignment (§5.3).

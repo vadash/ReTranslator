@@ -78,6 +78,23 @@ def structured_stream(*yields):
     )
 
 
+def test_structured_accepts_terminal_yield_after_idle_reminder_run():
+    stdout = ndjson(
+        {"type": "agent_start"},
+        assistant(stop="stop", text='{"alignments": []}'),
+        {"type": "agent_end", "isTerminal": True},
+        {"type": "agent_start"},
+        assistant(stop="toolUse"),
+        yielded(),
+        {"type": "agent_end", "isTerminal": True},
+    )
+
+    result = validate_structured(stdout)
+
+    assert result.data.model_dump() == VALID_DATA
+    assert result.output_tokens == 34
+
+
 def validate_prose(stdout, **changes):
     arguments = {"stdin": b"source", "stdout": stdout, "returncode": 0, "model_selector": SELECTOR}
     arguments.update(changes)
@@ -146,6 +163,19 @@ def test_prose_rejects_incomplete_stop_reasons(stop, error):
 def test_rejects_malformed_or_nonterminal_streams(stdout):
     with pytest.raises(WorkerMalformedStreamError):
         validate_prose(stdout)
+
+
+def test_structured_rejects_duplicate_terminal_agent_end_without_new_start():
+    stdout = ndjson(
+        {"type": "agent_start"},
+        assistant(stop="toolUse"),
+        yielded(),
+        {"type": "agent_end", "isTerminal": True},
+        {"type": "agent_end", "isTerminal": True},
+    )
+
+    with pytest.raises(WorkerMalformedStreamError):
+        validate_structured(stdout)
 
 
 @pytest.mark.parametrize(
@@ -506,6 +536,16 @@ def test_well_formed_transient_error_event_is_retryable():
                 {"type": "agent_end", "isTerminal": True},
             )
         )
+
+
+def test_closed_completion_stream_before_finish_reason_is_retryable():
+    message = assistant(stop="error")
+    message["message"]["errorMessage"] = (
+        "OpenAI completions stream closed before a finish_reason was received"
+    )
+
+    with pytest.raises(WorkerTransientError):
+        validate_prose(ndjson(message, {"type": "agent_end", "isTerminal": True}))
 
 
 def test_schema_attempt_limit_includes_prior_transient_attempts(tmp_path):

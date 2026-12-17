@@ -188,6 +188,7 @@ def save_failed_worker_log(
 _TRANSIENT = re.compile(
     r"\b(?:HTTP(?:/\d(?:\.\d)?)?\s*|status(?:\s+code)?[\s:=]*|error[\s:=]*)5\d\d\b"
     r"|\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN)\b"
+    r"|\bstream closed before a finish_reason\b"
     r"|\b(?:network error|network connection|connection reset|connection timed out|"
     r"connection refused|fetch failed|service unavailable|bad gateway|gateway timeout)\b",
     re.IGNORECASE,
@@ -485,8 +486,21 @@ def _validated_stream(
         for index, event in enumerate(events)
         if event["type"] == "agent_end" and event.get("isTerminal") is True
     ]
-    if len(terminals) != 1 or terminals[0] != len(events) - 1:
-        raise WorkerMalformedStreamError("Worker requires exactly one final terminal agent_end")
+    if not terminals or terminals[-1] != len(events) - 1:
+        raise WorkerMalformedStreamError("Worker requires one final terminal agent_end")
+    if len(terminals) > 1:
+        if not is_structured:
+            raise WorkerMalformedStreamError("Worker requires exactly one final terminal agent_end")
+        previous_terminal = -1
+        for terminal in terminals:
+            if not any(
+                events[index]["type"] == "agent_start"
+                for index in range(previous_terminal + 1, terminal)
+            ):
+                raise WorkerMalformedStreamError(
+                    "Structured worker terminal agent_end events require intervening agent_start"
+                )
+            previous_terminal = terminal
     if not messages:
         raise WorkerMalformedStreamError("Worker produced no completed assistant message")
     outputs = [
