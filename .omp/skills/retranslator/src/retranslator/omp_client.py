@@ -25,11 +25,17 @@ from retranslator.contracts import SchemaCache
 
 class WorkerError(RuntimeError):
     def __init__(
-        self, message: str, *, log_path: Path | None = None, stage: str | None = None
+        self,
+        message: str,
+        *,
+        log_path: Path | None = None,
+        stage: str | None = None,
+        attempts: int | None = None,
     ) -> None:
         super().__init__(message)
         self.log_path = log_path
         self.stage = stage
+        self.attempts = attempts
 
 
 class WorkerInvocationError(WorkerError):
@@ -594,6 +600,7 @@ class OmpClient:
         omp_exe: str = "omp",
         subprocess_runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
         schema_cache: SchemaCache | None = None,
+        on_retry: Callable[[str, int, WorkerError], None] | None = None,
     ) -> None:
         self.logs_dir = logs_dir
         self.omp_exe = omp_exe
@@ -601,6 +608,7 @@ class OmpClient:
         self._owns_cache = schema_cache is None
         self._schema_cache = schema_cache if schema_cache is not None else SchemaCache()
         self._closed = False
+        self.on_retry = on_retry
 
     def close(self) -> None:
         if self._owns_cache:
@@ -758,6 +766,7 @@ class OmpClient:
             except WorkerError as exc:
                 error = exc
             error.stage = stage
+            error.attempts = attempt
             if self.logs_dir is not None:
                 error.log_path = save_failed_worker_log(
                     self.logs_dir,
@@ -769,8 +778,12 @@ class OmpClient:
                     error_reason=str(error),
                 )
             if isinstance(error, WorkerSchemaError) and attempt < MAX_SCHEMA_ATTEMPTS:
+                if self.on_retry is not None:
+                    self.on_retry(stage, attempt, error)
                 stdin = (user_prompt + _SINGLE_OBJECT_INSTRUCTION).encode("utf-8")
                 continue
             if isinstance(error, WorkerTransientError) and attempt < MAX_TRANSIENT_ATTEMPTS:
+                if self.on_retry is not None:
+                    self.on_retry(stage, attempt, error)
                 continue
             raise error

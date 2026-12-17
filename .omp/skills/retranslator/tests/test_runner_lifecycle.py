@@ -759,3 +759,58 @@ def test_atomic_status_transitions_and_structured_runner_log_fields(tmp_path, mo
     )
     assert publication["output_path"] == str(paths.output_txt_path("ru"))
     assert publication["published_version"] == 1
+
+
+def test_locked_glossary_logs_glossary_stale_output_path(tmp_path, monkeypatch):
+    paths = make_paths(tmp_path, (("abcdefghij",),))
+    worker = PipelineWorker(paths)
+    real_export = export.export_book
+
+    def fail_glossary(book_path: Path):
+        real_export(book_path)
+        raise PermissionError(13, "Permission denied", str(paths.glossary_path))
+
+    monkeypatch.setattr(export, "export_book", fail_glossary)
+    with OmpClient(subprocess_runner=worker, logs_dir=paths.logs_dir) as client:
+        summary = run_translation(paths.book_path, client=client, no_review=True)
+    assert summary.published is False
+    records = log_records(paths)
+    stale = [record for record in records if record["outcome"] == "stale_output"]
+    assert stale and stale[-1]["output_path"] == str(paths.glossary_path)
+
+
+def test_transient_retry_emits_structured_retry_lines_in_runner_log(tmp_path):
+    paths = make_paths(tmp_path, (("abcdefghij",),))
+    worker = PipelineWorker(paths)
+    attempts = 0
+
+    def flaky_worker(argv, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            return subprocess.CompletedProcess(argv, 1, b"", b"HTTP 503 Service Unavailable")
+        return worker(argv, **kwargs)
+
+    with OmpClient(subprocess_runner=flaky_worker, logs_dir=paths.logs_dir) as client:
+        summary = run_translation(paths.book_path, client=client, no_review=True)
+    assert summary.chapters_translated == 1
+    records = log_records(paths)
+    retries = [record for record in records if record["outcome"] == "retry"]
+    assert [record["attempt"] for record in retries] == [1, 2]
+
+
+def test_overrides_dirty_after_prior_export_catches_up_glossary_on_resume(tmp_path):
+    paths = make_paths(tmp_path, (("abcdefghij",),))
+    execute(
+        paths,
+        "UPDATE book_meta SET overrides_sha256 = ? WHERE id = 1",
+        (store.compute_overrides_sha256(paths.overrides_path),),
+    )
+    paths.overrides_path.write_text(
+        "source\ttarget\ttype\tnotes\n王\tКороль\ttitle\t\n", encoding="utf-8"
+    )
+    worker = PipelineWorker(paths)
+    with OmpClient(subprocess_runner=worker, logs_dir=paths.logs_dir) as client:
+        run_translation(paths.book_path, client=client, no_review=True)
+    assert paths.glossary_path.is_file()
+    assert "Король" in paths.glossary_path.read_text(encoding="utf-8")

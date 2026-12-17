@@ -310,9 +310,11 @@ def _halt_chapter(
     exc: BaseException,
 ) -> None:
     log_path = exc.log_path if isinstance(exc, WorkerError) else None
+    attempts = exc.attempts if isinstance(exc, WorkerError) else None
     log_context.log(
         stage=stage,
         outcome="halted",
+        attempt=attempts,
         reason=str(exc),
         message=f"chapter {log_context.chapter_num}: halted at stage {stage}: {exc}",
         error_log_path=str(log_path) if log_path is not None else None,
@@ -527,12 +529,29 @@ class _LifecycleClient:
         self._inner = inner
         self._lifecycle = run_lifecycle
 
+    def _on_worker_retry(self, stage: str, attempt: int, error: WorkerError) -> None:
+        self._lifecycle.log(
+            stage=stage,
+            outcome="retry",
+            attempt=attempt,
+            reason=str(error),
+            message=f"worker retry after attempt {attempt} in stage {stage}: {error}",
+        )
+
     def _with_quota[T](self, call: Callable[[], T]) -> T:
-        while True:
-            try:
-                return call()
-            except WorkerQuotaError as exc:
-                self._lifecycle.handle_quota(exc)
+        previous_on_retry = getattr(self._inner, "on_retry", None)
+        has_hook = hasattr(self._inner, "on_retry")
+        if has_hook:
+            self._inner.on_retry = self._on_worker_retry
+        try:
+            while True:
+                try:
+                    return call()
+                except WorkerQuotaError as exc:
+                    self._lifecycle.handle_quota(exc)
+        finally:
+            if has_hook:
+                self._inner.on_retry = previous_on_retry
 
     def call_prose(
         self,
@@ -571,6 +590,52 @@ class _LifecycleClient:
         )
 
 
+def _resolve_stale_output_path(
+    exc: OSError,
+    *,
+    txt_path: Path,
+    glossary_path: Path,
+) -> Path:
+    candidates = [exc.filename2, exc.filename]
+    for candidate in candidates:
+        if not isinstance(candidate, (str, bytes, os.PathLike)):
+            continue
+        raw = os.fsdecode(candidate)
+        if not raw:
+            continue
+        resolved = Path(raw)
+        if resolved == glossary_path or (
+            resolved.parent == glossary_path.parent
+            and resolved.name.startswith(f".{glossary_path.name}.")
+        ):
+            return glossary_path
+        if resolved == txt_path or resolved.name.startswith(f".{txt_path.name}."):
+            return txt_path
+    return txt_path
+
+
+def _build_run_summary(
+    paths: store.WorkspacePaths,
+    *,
+    results: Sequence[ChapterRunResult],
+    published_catchup: bool,
+    target_lang: str,
+    run_state: str,
+    abrupt_stop_status: lifecycle.RunnerStatus | None,
+) -> RunSummary:
+    published = results[-1].published if results else published_catchup
+    return RunSummary(
+        paths.book_path,
+        len(results),
+        published,
+        paths.output_txt_path(target_lang) if published else None,
+        paths.glossary_path if published else None,
+        sum(result.diagnostic is not None for result in results),
+        run_state=run_state,
+        abrupt_stop_status=abrupt_stop_status,
+    )
+
+
 def _publish_chapter(
     paths: store.WorkspacePaths,
     *,
@@ -583,19 +648,22 @@ def _publish_chapter(
     try:
         export.export_book(paths.book_path)
     except OSError as exc:
+        stale_path = _resolve_stale_output_path(
+            exc, txt_path=output_path, glossary_path=paths.glossary_path
+        )
         logger.warning(
             "Export skipped for locked or unwritable output %s (stale published_version): %s",
-            output_path,
+            stale_path,
             exc,
         )
         log_context.log(
             stage="publish",
             outcome="stale_output",
             reason=str(exc),
-            output_path=str(output_path),
+            output_path=str(stale_path),
             message=(
                 f"chapter {log_context.chapter_num}: export skipped for locked or unwritable "
-                f"output path {output_path}: {exc}"
+                f"output path {stale_path}: {exc}"
             ),
         )
         return False
@@ -1948,10 +2016,11 @@ def _catch_up_publication(
     if row is None:
         return False
     content_version, published_version, overrides_sha256 = row
-    if content_version <= 0:
-        return False
     disk_overrides_sha256 = store.compute_overrides_sha256(paths.overrides_path)
-    if published_version >= content_version and overrides_sha256 == disk_overrides_sha256:
+    txt_stale = content_version > 0 and published_version < content_version
+    has_prior_export = published_version > 0 or overrides_sha256 is not None
+    glossary_stale = has_prior_export and overrides_sha256 != disk_overrides_sha256
+    if not txt_stale and not glossary_stale:
         return False
     run_lifecycle.transition("publish")
     log_context = _ChapterLogContext(
@@ -2002,6 +2071,14 @@ def _run_locked(
         if not paths.db_path.is_file():
             if not translation_model:
                 raise ValueError("New books require --translation-model")
+            lifecycle_obj = _RunLifecycle(
+                paths,
+                now_fn=now_fn,
+                sleep_fn=sleep_fn,
+                pause_poll_interval=pause_poll_interval,
+                active_range=None,
+            )
+            lifecycle_obj._write_status("preparing")
             prepare_book(
                 paths.book_path,
                 translation_model=translation_model,
@@ -2078,15 +2155,20 @@ def _run_locked(
                 ]
         if not translation_model:
             raise ValueError("Translation requires --translation-model")
-        lifecycle_obj = _RunLifecycle(
-            paths,
-            now_fn=now_fn,
-            sleep_fn=sleep_fn,
-            pause_poll_interval=pause_poll_interval,
-            active_range=active_range,
+        prior_status = (
+            None if lifecycle_obj is not None else lifecycle.read_runner_status(paths.status_path)
         )
+        if lifecycle_obj is None:
+            lifecycle_obj = _RunLifecycle(
+                paths,
+                now_fn=now_fn,
+                sleep_fn=sleep_fn,
+                pause_poll_interval=pause_poll_interval,
+                active_range=active_range,
+            )
+        else:
+            lifecycle_obj.active_range = active_range
         lifecycle_obj.chapter_num = pending[0] if pending else None
-        prior_status = lifecycle.read_runner_status(paths.status_path)
         if prior_run_state == "running":
             abrupt_status = prior_status
             abrupt_chapter = (
@@ -2187,26 +2269,20 @@ def _run_locked(
                     "UPDATE book_meta SET run_state = 'idle', quota_reset_at = NULL WHERE id = 1"
                 )
             lifecycle_obj.transition("idle")
-            published = results[-1].published if results else published_catchup
-            return RunSummary(
-                paths.book_path,
-                len(results),
-                published,
-                paths.output_txt_path(target_lang) if published else None,
-                paths.glossary_path if published else None,
-                sum(result.diagnostic is not None for result in results),
+            return _build_run_summary(
+                paths,
+                results=results,
+                published_catchup=published_catchup,
+                target_lang=target_lang,
                 run_state="idle",
                 abrupt_stop_status=abrupt_status,
             )
         except _PauseRequested:
-            published = results[-1].published if results else published_catchup
-            return RunSummary(
-                paths.book_path,
-                len(results),
-                published,
-                paths.output_txt_path(target_lang) if published else None,
-                paths.glossary_path if published else None,
-                sum(result.diagnostic is not None for result in results),
+            return _build_run_summary(
+                paths,
+                results=results,
+                published_catchup=published_catchup,
+                target_lang=target_lang,
                 run_state="paused",
                 abrupt_stop_status=abrupt_status,
             )
