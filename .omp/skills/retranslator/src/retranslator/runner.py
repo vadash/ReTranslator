@@ -429,6 +429,33 @@ def _structural_attempts(attempt_counts: Iterable[int], exc: BaseException) -> i
     return max(attempt_counts, default=0) or None
 
 
+def _persist_halt_state(
+    paths: store.WorkspacePaths,
+    *,
+    stage: str,
+    message: str,
+    log_path: Path | None,
+    chapter_num: int | None,
+    active_range: str | None,
+) -> None:
+    try:
+        with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
+            conn.execute(
+                "UPDATE book_meta SET run_state = 'halted', last_error_stage = ?, "
+                "last_error_message = ?, last_error_log_path = ? WHERE id = 1",
+                (stage, message, str(log_path) if log_path is not None else None),
+            )
+    except sqlite3.Error as db_exc:
+        _report_sqlite_failure(
+            paths,
+            db_exc,
+            chapter_num=chapter_num,
+            active_range=active_range,
+            stage=stage,
+            attempt_halt=False,
+        )
+
+
 def _halt_chapter(
     log_context: _ChapterLogContext,
     paths: store.WorkspacePaths,
@@ -448,22 +475,14 @@ def _halt_chapter(
         message=f"chapter {log_context.chapter_num}: halted at stage {stage}: {exc}",
         error_log_path=str(log_path) if log_path is not None else None,
     )
-    try:
-        with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
-            conn.execute(
-                "UPDATE book_meta SET run_state = 'halted', last_error_stage = ?, "
-                "last_error_message = ?, last_error_log_path = ? WHERE id = 1",
-                (stage, str(exc), str(log_path) if log_path is not None else None),
-            )
-    except sqlite3.Error as db_exc:
-        _report_sqlite_failure(
-            paths,
-            db_exc,
-            chapter_num=log_context.chapter_num,
-            active_range=log_context.active_range,
-            stage=stage,
-            attempt_halt=False,
-        )
+    _persist_halt_state(
+        paths,
+        stage=stage,
+        message=str(exc),
+        log_path=log_path,
+        chapter_num=log_context.chapter_num,
+        active_range=log_context.active_range,
+    )
 
 
 def _run_pre_operation_backup(
@@ -472,6 +491,7 @@ def _run_pre_operation_backup(
     *,
     now_fn: Callable[[], datetime],
     verify_backup_fn: Callable[[sqlite3.Connection], None] | None,
+    reset_counter: bool = True,
 ) -> store.BackupResult:
     lifecycle_obj.transition("backup")
     try:
@@ -487,29 +507,18 @@ def _run_pre_operation_backup(
             reason=str(exc),
             message=f"backup failed: {exc}",
         )
-        try:
-            with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
-                conn.execute(
-                    "UPDATE book_meta SET run_state = 'halted', last_error_stage = 'backup', "
-                    "last_error_message = ?, last_error_log_path = NULL WHERE id = 1",
-                    (str(exc),),
-                )
-        except sqlite3.Error as db_exc:
-            _report_sqlite_failure(
-                paths,
-                db_exc,
-                chapter_num=lifecycle_obj.chapter_num,
-                active_range=lifecycle_obj.active_range,
-                stage="backup",
-                attempt_halt=False,
-            )
-        try:
-            lifecycle_obj._write_status("halted")
-        except OSError:
-            pass
+        _persist_halt_state(
+            paths,
+            stage="backup",
+            message=str(exc),
+            log_path=None,
+            chapter_num=lifecycle_obj.chapter_num,
+            active_range=lifecycle_obj.active_range,
+        )
         raise RunnerHaltError(str(exc), stage="backup") from exc
-    with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
-        store.reset_backup_counter(conn)
+    if reset_counter:
+        with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
+            store.reset_backup_counter(conn)
     lifecycle_obj.log(
         stage="backup",
         outcome="completed",
@@ -547,12 +556,6 @@ class _PauseRequested(Exception):
 _UNSET = object()
 
 
-def _as_utc(value: datetime) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        return value.replace(tzinfo=UTC)
-    return value.astimezone(UTC)
-
-
 def _parse_quota_timestamp(raw: str | None) -> datetime | None:
     if not raw:
         return None
@@ -563,7 +566,7 @@ def _parse_quota_timestamp(raw: str | None) -> datetime | None:
         parsed = datetime.fromisoformat(normalized)
     except ValueError:
         return None
-    return _as_utc(parsed)
+    return store.as_utc(parsed)
 
 
 class _RunLifecycle:
@@ -664,7 +667,7 @@ class _RunLifecycle:
         commit_waiting: bool,
         commit_resume: bool,
     ) -> None:
-        reset_at = _as_utc(reset_at)
+        reset_at = store.as_utc(reset_at)
         reset_iso = reset_at.isoformat()
         resume_stage = self.stage
         if commit_waiting:
@@ -688,7 +691,7 @@ class _RunLifecycle:
         )
         while True:
             self.check_pause("pause requested during quota cooldown")
-            current = _as_utc(self.now_fn())
+            current = store.as_utc(self.now_fn())
             if current >= reset_at:
                 break
             remaining = (reset_at - current).total_seconds()
@@ -714,8 +717,8 @@ class _RunLifecycle:
         )
 
     def handle_quota(self, exc: WorkerQuotaError) -> None:
-        now = _as_utc(self.now_fn())
-        reset_at = _as_utc(exc.reset_at) if exc.reset_at is not None else None
+        now = store.as_utc(self.now_fn())
+        reset_at = store.as_utc(exc.reset_at) if exc.reset_at is not None else None
         quota_stage = exc.stage or self.stage
         if reset_at is None or reset_at <= now:
             self.paused("quota without reliable reset time")
@@ -2480,7 +2483,7 @@ def _run_locked(
                 persisted_reset = _parse_quota_timestamp(
                     str(prior_quota_reset) if prior_quota_reset is not None else None
                 )
-                if persisted_reset is not None and persisted_reset > _as_utc(now_fn()):
+                if persisted_reset is not None and persisted_reset > store.as_utc(now_fn()):
                     lifecycle_obj.wait_for_quota(
                         persisted_reset,
                         reason="persisted quota cooldown",

@@ -173,7 +173,7 @@ def verify_sqlite_backup(conn: sqlite3.Connection) -> None:
         raise BackupError(f"backup verification failed: {exc}") from exc
 
 
-def _as_utc(value: datetime) -> datetime:
+def as_utc(value: datetime) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)
@@ -214,7 +214,7 @@ def create_verified_backup(
     if not paths.db_path.is_file():
         raise BackupError(f"database file does not exist: {paths.db_path}")
     verifier = verify_fn or verify_sqlite_backup
-    timestamp = _as_utc((now_fn or (lambda: datetime.now(UTC)))())
+    timestamp = as_utc((now_fn or (lambda: datetime.now(UTC)))())
     temp_path: Path | None = None
     published = False
     try:
