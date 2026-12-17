@@ -550,3 +550,69 @@ def test_sample_default_models_are_used_for_worker_calls(tmp_path):
     production = read_row(paths, "chapters", "WHERE chapter_num = 1")
     assert production["draft_prose"] is None
     assert Path(paths.sample_db).is_file()
+
+
+def test_reject_after_approval_is_refused_and_preserves_approved_status(tmp_path):
+    paths = make_paths(tmp_path, (("approval refusal paragraph",),))
+    worker = PipelineWorker(paths)
+    _build_sample(paths, [1], worker)
+    sample.approve_sample(paths.book_path)
+
+    with pytest.raises(ValueError, match="already approved"):
+        sample.reject_sample(paths.book_path, worker_runner=worker)
+
+    meta = read_row(paths, "book_meta")
+    assert meta["sample_status"] == "approved"
+    assert not paths.sample_db.exists()
+
+
+def test_approve_deletes_sample_dbs_while_holding_runner_lock(tmp_path, monkeypatch):
+    paths = make_paths(tmp_path, (("lock check chapter",),))
+    worker = PipelineWorker(paths)
+    _build_sample(paths, [1], worker)
+    lock_held_during_cleanup: list[bool] = []
+    real_cleanup = sample.cleanup_sample_dbs
+
+    def spy_cleanup(target_paths):
+        lock_held_during_cleanup.append(sample.lifecycle.is_lock_held(target_paths.lock_path))
+        return real_cleanup(target_paths)
+
+    monkeypatch.setattr(sample, "cleanup_sample_dbs", spy_cleanup)
+    sample.approve_sample(paths.book_path)
+    assert lock_held_during_cleanup == [True]
+
+
+def test_rejection_crash_between_replace_and_meta_commit_forces_bundle_rebuild(
+    tmp_path, monkeypatch
+):
+    paths = make_paths(tmp_path, (("crash replace paragraph",),))
+    worker_v1 = PipelineWorker(paths)
+    _build_sample(paths, [1], worker_v1)
+    old_translation = paths.sample_translation_path.read_text(encoding="utf-8")
+
+    # Simulate a process crash immediately after os.replace during rejection.
+    paths.style_path.write_text("Use crisp prose.\n", encoding="utf-8")
+    real_replace = sample.os.replace
+    replaced = False
+
+    def crash_right_after_replace(src, dst):
+        nonlocal replaced
+        real_replace(src, dst)
+        if Path(dst) == paths.sample_db:
+            replaced = True
+            raise RuntimeError("simulated crash immediately after sample.db promotion")
+
+    monkeypatch.setattr(sample.os, "replace", crash_right_after_replace)
+    with pytest.raises(RuntimeError, match="simulated crash immediately after"):
+        sample.reject_sample(paths.book_path, worker_runner=PipelineWorker(paths))
+    assert replaced is True
+
+    monkeypatch.setattr(sample.os, "replace", real_replace)
+    meta = read_row(paths, "book_meta")
+    assert meta["sample_status"] == "pending"
+    assert meta["sample_export_complete"] == 0
+    assert paths.sample_translation_path.read_text(encoding="utf-8") == old_translation
+
+    recovered = sample.show_sample(paths.book_path)
+    assert recovered.rebuilt_export is True
+    assert read_row(paths, "book_meta")["sample_export_complete"] == 1

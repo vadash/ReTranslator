@@ -380,9 +380,16 @@ def build_q69_evaluation_prompt(
             "2. style.md — конкретные правила стиля для style.md, пригодные для "
             "следующих глав.\n"
         )
+    language_line = (
+        ""
+        if language == "en"
+        else f"Target language: {target_lang.strip()}. Write the entire evaluation and "
+        f"style.md rules in {target_lang.strip()}.\n\n"
+    )
     return (
         "You are an independent literary translation reviewer. Evaluate the translation "
         "sample.\n\n"
+        f"{language_line}"
         "Files:\n"
         f"- Original: {original_filename}\n"
         f"- Translation: {translation_filename}\n"
@@ -553,6 +560,13 @@ def generate_sample_locked(
     run_sample_chapters_fn(paths, list(chapters))
     if not paths.sample_build_db.is_file():
         raise FileNotFoundError(f"Sample build database not found: {paths.sample_build_db}")
+    # Clear export completeness before replacing an existing pending sample.db so a crash
+    # between os.replace and the post-promotion commit still forces bundle rebuild on resume.
+    with store.write_transaction(conn):
+        conn.execute(
+            "UPDATE book_meta SET sample_export_complete = 0 "
+            "WHERE id = 1 AND sample_status = 'pending'"
+        )
     os.replace(paths.sample_build_db, paths.sample_db)
     with store.write_transaction(conn):
         conn.execute(
@@ -613,18 +627,18 @@ def approve_sample(book_path: Path | str) -> SampleApprovalResult:
     paths = store.WorkspacePaths.for_book(book_path)
     if not paths.db_path.is_file():
         raise FileNotFoundError(f"Prepared workspace database not found: {paths.db_path}")
-    with (
-        lifecycle.RunnerLock(paths.lock_path, paths.status_path),
-        closing(store.open_writer(paths.db_path)) as conn,
-        store.write_transaction(conn),
-    ):
-        cursor = conn.execute(
-            "UPDATE book_meta SET sample_status = 'approved', "
-            "sample_export_complete = 0 WHERE id = 1"
-        )
-        if cursor.rowcount != 1:
-            raise ValueError("Book metadata row is missing; book is not prepared")
-    deleted = cleanup_sample_dbs(paths)
+    with lifecycle.RunnerLock(paths.lock_path, paths.status_path):
+        with (
+            closing(store.open_writer(paths.db_path)) as conn,
+            store.write_transaction(conn),
+        ):
+            cursor = conn.execute(
+                "UPDATE book_meta SET sample_status = 'approved', "
+                "sample_export_complete = 0 WHERE id = 1"
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("Book metadata row is missing; book is not prepared")
+        deleted = cleanup_sample_dbs(paths)
     return SampleApprovalResult(
         book_path=paths.book_path,
         sample_status="approved",
@@ -657,11 +671,16 @@ def reject_sample(
         ).fetchone()
         if row is None:
             raise ValueError("Book metadata row is missing; book is not prepared")
+        status = str(row[1])
+        if status == "approved":
+            raise ValueError("Sample is already approved; cannot reject an approved sample")
         chapters = _chapter_list_from_json(row[0])
         if not chapters:
             raise ValueError(
                 "No sample chapters saved in book_meta; generate a sample before rejection"
             )
+        if status != "pending":
+            raise ValueError(f"Sample status is {status!r}; expected 'pending'")
         if (
             translation_model is not None
             or editor_model is not None
