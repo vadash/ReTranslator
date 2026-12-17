@@ -22,6 +22,7 @@ from retranslator.alignment import (
     align_chapter,
 )
 from retranslator.constants import (
+    BACKUP_INTERVAL_CHAPTERS,
     CALIBRATION_WINDOW_SAMPLES,
     CHAR_RATIO_MIN_CHAPTERS,
     CHAR_RATIO_WARN_HIGH,
@@ -465,6 +466,80 @@ def _halt_chapter(
         )
 
 
+def _run_pre_operation_backup(
+    paths: store.WorkspacePaths,
+    lifecycle_obj: "_RunLifecycle",
+    *,
+    now_fn: Callable[[], datetime],
+    verify_backup_fn: Callable[[sqlite3.Connection], None] | None,
+) -> store.BackupResult:
+    lifecycle_obj.transition("backup")
+    try:
+        result = store.create_verified_backup(
+            paths,
+            now_fn=now_fn,
+            verify_fn=verify_backup_fn,
+        )
+    except store.BackupError as exc:
+        lifecycle_obj.log(
+            stage="backup",
+            outcome="halted",
+            reason=str(exc),
+            message=f"backup failed: {exc}",
+        )
+        try:
+            with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
+                conn.execute(
+                    "UPDATE book_meta SET run_state = 'halted', last_error_stage = 'backup', "
+                    "last_error_message = ?, last_error_log_path = NULL WHERE id = 1",
+                    (str(exc),),
+                )
+        except sqlite3.Error as db_exc:
+            _report_sqlite_failure(
+                paths,
+                db_exc,
+                chapter_num=lifecycle_obj.chapter_num,
+                active_range=lifecycle_obj.active_range,
+                stage="backup",
+                attempt_halt=False,
+            )
+        try:
+            lifecycle_obj._write_status("halted")
+        except OSError:
+            pass
+        raise RunnerHaltError(str(exc), stage="backup") from exc
+    with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
+        store.reset_backup_counter(conn)
+    lifecycle_obj.log(
+        stage="backup",
+        outcome="completed",
+        message=f"verified backup created: {result.backup_path}",
+        backup_path=str(result.backup_path),
+        pruned_count=len(result.pruned_paths),
+    )
+    return result
+
+
+def _maybe_run_scheduled_backup(
+    paths: store.WorkspacePaths,
+    lifecycle_obj: "_RunLifecycle",
+    *,
+    backup_interval: int,
+    now_fn: Callable[[], datetime],
+    verify_backup_fn: Callable[[sqlite3.Connection], None] | None,
+) -> None:
+    with closing(store.open_readonly(paths.db_path)) as conn, store.read_transaction(conn):
+        row = conn.execute("SELECT chapters_since_backup FROM book_meta WHERE id = 1").fetchone()
+    if row is None or int(row[0]) < backup_interval:
+        return
+    _run_pre_operation_backup(
+        paths,
+        lifecycle_obj,
+        now_fn=now_fn,
+        verify_backup_fn=verify_backup_fn,
+    )
+
+
 class _PauseRequested(Exception):
     pass
 
@@ -593,8 +668,9 @@ class _RunLifecycle:
         reset_iso = reset_at.isoformat()
         resume_stage = self.stage
         if commit_waiting:
-            with closing(store.open_writer(self.paths.db_path)) as conn, store.write_transaction(
-                conn
+            with (
+                closing(store.open_writer(self.paths.db_path)) as conn,
+                store.write_transaction(conn),
             ):
                 conn.execute(
                     "UPDATE book_meta SET run_state = 'waiting_quota', quota_reset_at = ? "
@@ -621,8 +697,9 @@ class _RunLifecycle:
                 break
             self.sleep_fn(sleep_for)
         if commit_resume:
-            with closing(store.open_writer(self.paths.db_path)) as conn, store.write_transaction(
-                conn
+            with (
+                closing(store.open_writer(self.paths.db_path)) as conn,
+                store.write_transaction(conn),
             ):
                 conn.execute(
                     "UPDATE book_meta SET run_state = 'running', quota_reset_at = NULL WHERE id = 1"
@@ -2201,6 +2278,8 @@ def _run_locked(
     sleep_fn: Callable[[float], None],
     pause_poll_interval: float,
     chapters_range: tuple[int, int] | None = None,
+    backup_interval: int = BACKUP_INTERVAL_CHAPTERS,
+    verify_backup_fn: Callable[[sqlite3.Connection], None] | None = None,
 ) -> RunSummary:
     lifecycle_obj: _RunLifecycle | None = None
     results: list[ChapterRunResult] = []
@@ -2280,9 +2359,7 @@ def _run_locked(
             saved_active_range = str(meta[8]) if meta[8] is not None else None
             prior_run_state = str(meta[9] or "idle")
             prior_quota_reset = meta[10]
-            max_row = conn.execute(
-                "SELECT COALESCE(MAX(chapter_num), 0) FROM chapters"
-            ).fetchone()
+            max_row = conn.execute("SELECT COALESCE(MAX(chapter_num), 0) FROM chapters").fetchone()
             max_chapter = int(max_row[0]) if max_row is not None else 0
             if chapters_range is not None:
                 range_start, range_end = chapters_range
@@ -2432,18 +2509,21 @@ def _run_locked(
                     output_budget=output_budget,
                 )
             lifecycle_obj.check_pause()
-            published_catchup = _catch_up_publication(
-                paths, lifecycle_obj, target_lang=target_lang
+            _maybe_run_scheduled_backup(
+                paths,
+                lifecycle_obj,
+                backup_interval=backup_interval,
+                now_fn=now_fn,
+                verify_backup_fn=verify_backup_fn,
             )
+            published_catchup = _catch_up_publication(paths, lifecycle_obj, target_lang=target_lang)
             owned_client = (
                 OmpClient(logs_dir=paths.logs_dir, omp_exe=shutil.which("omp") or "omp")
                 if client is None
                 else nullcontext(client)
             )
             with owned_client as active_client:
-                lifecycle_client = cast(
-                    OmpClient, _LifecycleClient(active_client, lifecycle_obj)
-                )
+                lifecycle_client = cast(OmpClient, _LifecycleClient(active_client, lifecycle_obj))
                 for chapter_num in pending:
                     lifecycle_obj.chapter_num = chapter_num
                     lifecycle_obj.check_pause()
@@ -2474,6 +2554,13 @@ def _run_locked(
                             pause_check=lifecycle_obj.check_pause,
                             now_fn=now_fn,
                         )
+                    )
+                    _maybe_run_scheduled_backup(
+                        paths,
+                        lifecycle_obj,
+                        backup_interval=backup_interval,
+                        now_fn=now_fn,
+                        verify_backup_fn=verify_backup_fn,
                     )
                     lifecycle_obj.check_pause()
             with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
@@ -2543,6 +2630,8 @@ def run_translation(
     sleep_fn: Callable[[float], None] | None = None,
     pause_poll_interval: float = PAUSE_POLL_INTERVAL_SECONDS,
     chapters_range: str | None = None,
+    backup_interval: int = BACKUP_INTERVAL_CHAPTERS,
+    verify_backup_fn: Callable[[sqlite3.Connection], None] | None = None,
 ) -> RunSummary:
     if input_budget is not None and input_budget <= 0:
         raise ValueError("input_budget must be greater than zero")
@@ -2552,6 +2641,8 @@ def run_translation(
         raise ValueError("editor_input_budget must be greater than zero")
     if repair_input_budget <= 0:
         raise ValueError("repair_input_budget must be greater than zero")
+    if isinstance(backup_interval, bool) or backup_interval <= 0:
+        raise ValueError("backup_interval must be greater than zero")
     parsed_chapters_range = (
         parse_chapter_range(chapters_range) if chapters_range is not None else None
     )
@@ -2579,4 +2670,6 @@ def run_translation(
             sleep_fn=effective_sleep,
             pause_poll_interval=pause_poll_interval,
             chapters_range=parsed_chapters_range,
+            backup_interval=backup_interval,
+            verify_backup_fn=verify_backup_fn,
         )

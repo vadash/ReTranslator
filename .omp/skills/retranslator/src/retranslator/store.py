@@ -1,12 +1,15 @@
 import hashlib
+import os
 import sqlite3
-from collections.abc import Iterator
+import tempfile
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from retranslator.constants import (
+    BACKUP_RETENTION_COUNT,
     CALIBRATION_ROLES,
     CALIBRATION_WINDOW_SAMPLES,
     CHAPTER_ORIGINS,
@@ -27,6 +30,17 @@ from retranslator.constants import (
 from retranslator.sectioning import CalibrationSample
 
 
+class BackupError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class BackupResult:
+    backup_path: Path
+    pruned_paths: tuple[Path, ...]
+    created_at: str
+
+
 @dataclass(frozen=True, slots=True)
 class WorkspacePaths:
     book_path: Path
@@ -40,6 +54,10 @@ class WorkspacePaths:
     @property
     def db_path(self) -> Path:
         return self.workspace_dir / "book.db"
+
+    @property
+    def backups_dir(self) -> Path:
+        return self.workspace_dir / "backups"
 
     @property
     def style_path(self) -> Path:
@@ -141,6 +159,103 @@ def read_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         yield conn
     finally:
         conn.execute("ROLLBACK")
+
+
+def verify_sqlite_backup(conn: sqlite3.Connection) -> None:
+    try:
+        integrity = conn.execute("PRAGMA integrity_check").fetchall()
+        if [tuple(row) for row in integrity] != [("ok",)]:
+            raise BackupError(f"backup integrity_check failed: {integrity!r}")
+        foreign_keys = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if foreign_keys:
+            raise BackupError(f"backup foreign_key_check failed: {foreign_keys!r}")
+    except sqlite3.Error as exc:
+        raise BackupError(f"backup verification failed: {exc}") from exc
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _unique_backup_path(backups_dir: Path, timestamp: datetime) -> tuple[Path, str]:
+    current = timestamp
+    while True:
+        stamp = current.strftime("%Y%m%dT%H%M%S%fZ")
+        candidate = backups_dir / f"book-{stamp}.db"
+        if not candidate.exists():
+            return candidate, current.isoformat()
+        # Same-microsecond backups must stay sortable and must not overwrite each other.
+        current += timedelta(microseconds=1)
+
+
+def _prune_backups(backups_dir: Path, retention_count: int) -> list[Path]:
+    snapshots = sorted(path for path in backups_dir.glob("book-*.db") if path.is_file())
+    excess = len(snapshots) - retention_count
+    if excess <= 0:
+        return []
+    pruned: list[Path] = []
+    for path in snapshots[:excess]:
+        path.unlink()
+        pruned.append(path)
+    return pruned
+
+
+def create_verified_backup(
+    paths: WorkspacePaths,
+    *,
+    retention_count: int = BACKUP_RETENTION_COUNT,
+    now_fn: Callable[[], datetime] | None = None,
+    verify_fn: Callable[[sqlite3.Connection], None] | None = None,
+) -> BackupResult:
+    if isinstance(retention_count, bool) or retention_count < 1:
+        raise ValueError("retention_count must be at least 1")
+    if not paths.db_path.is_file():
+        raise BackupError(f"database file does not exist: {paths.db_path}")
+    verifier = verify_fn or verify_sqlite_backup
+    timestamp = _as_utc((now_fn or (lambda: datetime.now(UTC)))())
+    temp_path: Path | None = None
+    published = False
+    try:
+        paths.backups_dir.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(
+            prefix=f".{paths.db_path.stem}-backup-",
+            suffix=".tmp",
+            dir=paths.backups_dir,
+        )
+        os.close(fd)
+        temp_path = Path(temp_name)
+        source_conn = open_readonly(paths.db_path)
+        try:
+            destination_conn = sqlite3.connect(temp_path, autocommit=True)
+            try:
+                source_conn.backup(destination_conn)
+                verifier(destination_conn)
+            finally:
+                destination_conn.close()
+        finally:
+            source_conn.close()
+        final_path, created_at = _unique_backup_path(paths.backups_dir, timestamp)
+        os.replace(temp_path, final_path)
+        published = True
+        pruned = _prune_backups(paths.backups_dir, retention_count)
+        return BackupResult(final_path, tuple(pruned), created_at)
+    except BackupError:
+        raise
+    except Exception as exc:
+        raise BackupError(f"backup failed: {exc}") from exc
+    finally:
+        if temp_path is not None and not published:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def reset_backup_counter(conn: sqlite3.Connection) -> None:
+    with _ambient_write_transaction(conn):
+        conn.execute("UPDATE book_meta SET chapters_since_backup = 0 WHERE id = 1")
 
 
 def compute_overrides_sha256(overrides_path: Path) -> str:
