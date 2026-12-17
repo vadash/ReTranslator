@@ -143,10 +143,7 @@ def build_parser() -> argparse.ArgumentParser:
     translate.add_argument(
         "--auto",
         action="store_true",
-        help=(
-            "Bypass Sample approval and run unattended; ambiguous seed alignment "
-            "still pauses."
-        ),
+        help=("Bypass Sample approval and run unattended; ambiguous seed alignment still pauses."),
     )
 
     sample_parser = subparsers.add_parser(
@@ -166,12 +163,8 @@ def build_parser() -> argparse.ArgumentParser:
     sample_reject.add_argument("--cheap-model", default=None)
     sample_reject.add_argument("--to", default=None, metavar="LANG")
     sample_reject_review = sample_reject.add_mutually_exclusive_group()
-    sample_reject_review.add_argument(
-        "--review", dest="no_review", action="store_false"
-    )
-    sample_reject_review.add_argument(
-        "--no-review", dest="no_review", action="store_true"
-    )
+    sample_reject_review.add_argument("--review", dest="no_review", action="store_false")
+    sample_reject_review.add_argument("--no-review", dest="no_review", action="store_true")
     sample_reject.set_defaults(no_review=None)
     sample_reject.add_argument(
         "--input",

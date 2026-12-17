@@ -332,10 +332,7 @@ def test_killed_writer_recovers_rollback_journal_and_resumes_cleanly(tmp_path):
     assert chapter_two["final_prose"] is None
     with closing(store.open_readonly(paths.db_path)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM character_facts").fetchone()[0] == 0
-        assert (
-            conn.execute("SELECT COUNT(*) FROM glossary WHERE entity_id = 99").fetchone()[0]
-            == 0
-        )
+        assert conn.execute("SELECT COUNT(*) FROM glossary WHERE entity_id = 99").fetchone()[0] == 0
 
     status_json = _run_cli(tmp_path, "status", str(paths.book_path), "--json")
     assert status_json.returncode == 0, status_json.stderr
@@ -365,9 +362,7 @@ def test_killed_writer_recovers_rollback_journal_and_resumes_cleanly(tmp_path):
     assert resumed.abrupt_stop_status.chapter_num == 2
     assert resumed.chapters_translated == 3
     records = log_records(paths)
-    abrupt_records = [
-        record for record in records if record["outcome"] == "abrupt_stop_detected"
-    ]
+    abrupt_records = [record for record in records if record["outcome"] == "abrupt_stop_detected"]
     assert len(abrupt_records) == 1
     assert abrupt_records[0]["prior_stage"] == "tx1_commit"
     assert abrupt_records[0]["prior_pid"] == child_pid
@@ -464,12 +459,8 @@ def test_explicit_chapters_range_2_3_translates_only_range_and_warns_mid_book(tm
     assert meta["active_range"] == "2-3"
     assert meta["run_state"] == "idle"
     for chapter_num, expected in ((1, None), (2, "translated"), (3, "translated"), (4, None)):
-        chapter = read_row(
-            paths, "chapters", "WHERE chapter_num = ?", (chapter_num,)
-        )
-        assert chapter["translation_status"] == (
-            expected if expected is not None else "pending"
-        )
+        chapter = read_row(paths, "chapters", "WHERE chapter_num = ?", (chapter_num,))
+        assert chapter["translation_status"] == (expected if expected is not None else "pending")
         if expected is None:
             assert chapter["final_prose"] is None
             assert chapter["draft_prose"] is None
@@ -526,8 +517,7 @@ def test_bare_resume_after_completed_active_range_continues_remaining_chapters(t
         def responder(root):
             observed.append(root.findtext("./source/paragraph") or "")
             return "\n\n".join(
-                "Перевод " + (item.text or "")
-                for item in root.findall("./source/paragraph")
+                "Перевод " + (item.text or "") for item in root.findall("./source/paragraph")
             )
 
         return PipelineWorker(paths, draft_responder=responder), observed
@@ -598,9 +588,7 @@ def test_settings_update_applies_only_to_unfinished_stages_without_replay(tmp_pa
         chapter = read_row(paths, "chapters", "WHERE chapter_num = ?", (chapter_num,))
         assert chapter["translation_status"] == "translated"
         assert chapter["proofread_status"] == "pending"
-    assert read_row(paths, "chapters", "WHERE chapter_num = 3")["translation_status"] == (
-        "pending"
-    )
+    assert read_row(paths, "chapters", "WHERE chapter_num = 3")["translation_status"] == ("pending")
 
     new_draft = "provider/new-draft:high"
     new_editor = "provider/new-editor:high"
@@ -631,9 +619,7 @@ def test_settings_update_applies_only_to_unfinished_stages_without_replay(tmp_pa
     for chapter_num in (1, 2):
         chapter = read_row(paths, "chapters", "WHERE chapter_num = ?", (chapter_num,))
         assert chapter["proofread_status"] == "completed"
-    assert read_row(paths, "chapters", "WHERE chapter_num = 3")["translation_status"] == (
-        "pending"
-    )
+    assert read_row(paths, "chapters", "WHERE chapter_num = 3")["translation_status"] == ("pending")
 
     third_worker = PipelineWorker(paths)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=third_worker) as client:

@@ -124,9 +124,7 @@ class FailingWorker(PipelineWorker):
             output = stream("x", provider="wrong", model="wrong")
             return subprocess.CompletedProcess(argv, 0, output, b"")
         if kind == "fallback":
-            return subprocess.CompletedProcess(
-                argv, 0, b'{"type": "retry_fallback_model"}\n', b""
-            )
+            return subprocess.CompletedProcess(argv, 0, b'{"type": "retry_fallback_model"}\n', b"")
         if kind == "malformed":
             return subprocess.CompletedProcess(argv, 0, b"not well formed json\n", b"")
         raise AssertionError(f"unknown failure kind: {kind}")
@@ -384,9 +382,7 @@ def test_quota_without_future_reset_pauses_without_sleeping_or_switching_models(
 
 def test_transient_failure_halts_after_five_attempts_then_fresh_resume_succeeds(tmp_path):
     paths = make_paths(tmp_path, (("abcdefghij",),))
-    worker = FailingWorker(
-        paths, fail_kind="draft", failure_kind="transient", failures=5
-    )
+    worker = FailingWorker(paths, fail_kind="draft", failure_kind="transient", failures=5)
     with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
         with pytest.raises(RunnerHaltError) as caught:
             run_translation(paths.book_path, client=client, no_review=True, auto=True)
@@ -496,9 +492,7 @@ def test_immediate_failure_halts_once_and_persists_error_metadata(
     assert meta["content_version"] == 0
 
 
-def test_sqlite_write_failure_rolls_back_commit_and_records_halt_when_writable(
-    tmp_path, capsys
-):
+def test_sqlite_write_failure_rolls_back_commit_and_records_halt_when_writable(tmp_path, capsys):
     paths = make_paths(tmp_path, (("abcdefghij",),))
     execute(
         paths,

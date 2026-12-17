@@ -341,14 +341,11 @@ def sanitize_tsv_cell(value: str) -> str:
     return value.replace("\t", " ").replace("\r", " ").replace("\n", " ")
 
 
-def render_glossary_tsv(
-    rows: Sequence[GlossaryRow], *, include_header: bool = False
-) -> str:
+def render_glossary_tsv(rows: Sequence[GlossaryRow], *, include_header: bool = False) -> str:
     lines = ["source\ttarget\ttype\tnotes"] if include_header else []
     lines.extend(
         "\t".join(
-            sanitize_tsv_cell(cell)
-            for cell in (row.source, row.target, row.entity_type, row.notes)
+            sanitize_tsv_cell(cell) for cell in (row.source, row.target, row.entity_type, row.notes)
         )
         for row in rows
     )
@@ -402,9 +399,7 @@ def _parse_sample_chapters(raw: str | None) -> tuple[int, ...]:
     if not isinstance(parsed, list):
         return ()
     return tuple(
-        item
-        for item in parsed
-        if isinstance(item, int) and not isinstance(item, bool) and item > 0
+        item for item in parsed if isinstance(item, int) and not isinstance(item, bool) and item > 0
     )
 
 

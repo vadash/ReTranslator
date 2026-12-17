@@ -725,10 +725,7 @@ def test_cli_translate_preserves_saved_target_lang_when_to_omitted(tmp_path, mon
     paths = store.WorkspacePaths.for_book(book)
     install_worker(monkeypatch, RecordedWorker(paths))
     assert (
-        main(
-            ["translate", str(book), "--translation-model", MODEL, "--no-review", "--auto"]
-        )
-        == 0
+        main(["translate", str(book), "--translation-model", MODEL, "--no-review", "--auto"]) == 0
     )
     meta = read_row(paths, "book_meta")
     assert meta["target_lang"] == "de"

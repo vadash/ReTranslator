@@ -41,8 +41,7 @@ class SamplePresentation:
     def format_presentation(self) -> str:
         chapters = ", ".join(str(num) for num in self.sample_chapters) or "(none)"
         terms = (
-            "\n".join(f"  {source} -> {target}" for source, target in self.key_terms)
-            or "  (none)"
+            "\n".join(f"  {source} -> {target}" for source, target in self.key_terms) or "  (none)"
         )
         lines = [
             f"Sample chapters: {chapters}",
@@ -185,9 +184,7 @@ def _render_chapter_blocks(blocks: Sequence[tuple[str | None, str]]) -> str:
     return "\n\n".join(chunks) + "\n"
 
 
-def _original_chapter_block(
-    conn: sqlite3.Connection, chapter_num: int
-) -> tuple[str | None, str]:
+def _original_chapter_block(conn: sqlite3.Connection, chapter_num: int) -> tuple[str | None, str]:
     row = conn.execute(
         "SELECT original_heading FROM chapters WHERE chapter_num = ?", (chapter_num,)
     ).fetchone()
@@ -204,12 +201,9 @@ def _original_chapter_block(
     return heading, "\n\n".join(paragraphs)
 
 
-def _translated_chapter_block(
-    conn: sqlite3.Connection, chapter_num: int
-) -> tuple[str | None, str]:
+def _translated_chapter_block(conn: sqlite3.Connection, chapter_num: int) -> tuple[str | None, str]:
     row = conn.execute(
-        "SELECT translated_heading, final_prose, draft_prose FROM chapters "
-        "WHERE chapter_num = ?",
+        "SELECT translated_heading, final_prose, draft_prose FROM chapters WHERE chapter_num = ?",
         (chapter_num,),
     ).fetchone()
     if row is None:
@@ -245,9 +239,7 @@ def _relevant_glossary_rows(
     matched = set(glossary.match_terms_in_text(source_text, candidates))
 
     relevant_entities: set[int] = set()
-    for entity_id, source, first_seen in (
-        (row[0], str(row[1]), row[5]) for row in glossary_rows
-    ):
+    for entity_id, source, first_seen in ((row[0], str(row[1]), row[5]) for row in glossary_rows):
         if first_seen in chapter_set or source.strip() in matched:
             relevant_entities.add(int(entity_id))
     for entity_id, source_alias in ((row[0], str(row[1])) for row in alias_rows):
@@ -256,8 +248,7 @@ def _relevant_glossary_rows(
 
     entries: dict[str, tuple[export.GlossaryRow, bool]] = {}
     for entity_id, source, target, entity_type, notes in (
-        (row[0], str(row[1]), str(row[2]), str(row[3]), str(row[4]))
-        for row in glossary_rows
+        (row[0], str(row[1]), str(row[2]), str(row[3]), str(row[4])) for row in glossary_rows
     ):
         row = export.GlossaryRow(source, target, entity_type, notes)
         key = export.normalize_source_key(source)

@@ -376,9 +376,7 @@ def test_edits_leave_bundle_until_rejection_regenerates_same_chapters_with_new_f
     assert replacement.sample_chapters == first.sample_chapters
     assert read_row(paths, "book_meta")["sample_chapters_json"] == saved_chapters
     assert replacement_worker.draft_roots
-    replacement_prompt = ElementTree.tostring(
-        replacement_worker.draft_roots[0], encoding="unicode"
-    )
+    replacement_prompt = ElementTree.tostring(replacement_worker.draft_roots[0], encoding="unicode")
     assert "New style marker" in replacement_prompt
     assert "Алиса-новая" in replacement_prompt
     updated_glossary = paths.sample_glossary_path.read_text(encoding="utf-8")
@@ -534,8 +532,7 @@ def test_approval_commits_approved_deletes_sample_dbs_and_leaves_chapters_untouc
     _build_sample(paths, [1], worker)
     paths.sample_build_db.write_bytes(b"stale build")
     chapters_before = [
-        tuple(row)
-        for row in query_rows(paths, "SELECT * FROM chapters ORDER BY chapter_num")
+        tuple(row) for row in query_rows(paths, "SELECT * FROM chapters ORDER BY chapter_num")
     ]
 
     result = sample.approve_sample(paths.book_path)
@@ -553,8 +550,7 @@ def test_approval_commits_approved_deletes_sample_dbs_and_leaves_chapters_untouc
     assert meta["sample_status"] == "approved"
     assert meta["sample_export_complete"] == 0
     chapters_after = [
-        tuple(row)
-        for row in query_rows(paths, "SELECT * FROM chapters ORDER BY chapter_num")
+        tuple(row) for row in query_rows(paths, "SELECT * FROM chapters ORDER BY chapter_num")
     ]
     assert chapters_after == chapters_before
     chapter = read_row(paths, "chapters", "WHERE chapter_num = 1")
@@ -950,9 +946,7 @@ def test_run_translation_auto_bypasses_sample_from_none(tmp_path, monkeypatch):
     assert read_row(paths, "chapters", "WHERE chapter_num = 1")["final_prose"] is not None
 
 
-def test_cli_translate_auto_bypasses_pending_sample_and_deletes_dbs(
-    tmp_path, monkeypatch, capsys
-):
+def test_cli_translate_auto_bypasses_pending_sample_and_deletes_dbs(tmp_path, monkeypatch, capsys):
     paths = make_paths(tmp_path, (("one pending auto",), ("two pending auto",)))
     install_worker(monkeypatch, PipelineWorker(paths))
     first = runner.run_translation(paths.book_path)
@@ -976,12 +970,10 @@ def test_cli_translate_auto_bypasses_pending_sample_and_deletes_dbs(
     assert len(production_worker.draft_models) == 2
     new_records = log_records(paths)[records_before:]
     assert not any(
-        record["stage"] == "sample" and record["outcome"] != "auto_bypass"
-        for record in new_records
+        record["stage"] == "sample" and record["outcome"] != "auto_bypass" for record in new_records
     )
     assert any(
-        record["stage"] == "sample" and record["outcome"] == "auto_bypass"
-        for record in new_records
+        record["stage"] == "sample" and record["outcome"] == "auto_bypass" for record in new_records
     )
 
 
@@ -1109,9 +1101,7 @@ def test_cli_translate_auto_prepares_ambiguous_fresh_book_and_translates(
     assert "Перевод A story begins." in (chapter["final_prose"] or "")
 
 
-def test_pause_request_during_sample_build_stages_clean_paused_summary(
-    tmp_path, monkeypatch
-):
+def test_pause_request_during_sample_build_stages_clean_paused_summary(tmp_path, monkeypatch):
     paths = make_paths(tmp_path, (("first pause sample",), ("second pause sample",)))
     pause_written = []
 
@@ -1177,9 +1167,7 @@ def test_sample_generation_waits_for_quota_then_resumes(tmp_path):
     assert meta["quota_reset_at"] is None
     assert clock.sleeps == pytest.approx([5, 5, 2])
     assert observed_states
-    assert all(
-        state == ("waiting_quota", reset_at.isoformat()) for state in observed_states
-    )
+    assert all(state == ("waiting_quota", reset_at.isoformat()) for state in observed_states)
     assert worker.draft_models == [DRAFT_MODEL, DRAFT_MODEL]
     assert paths.sample_db.is_file()
     assert not paths.sample_build_db.exists()

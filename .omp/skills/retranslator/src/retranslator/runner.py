@@ -2285,12 +2285,8 @@ def run_sample_chapters_in_db(
     cheap_model = meta[2] or editor_model
     target_lang = meta[3] or "ru"
     no_review = bool(meta[4])
-    output_budget = (
-        int(meta[5]) if meta[5] is not None else DEFAULT_OUTPUT_BUDGET_TOKENS
-    )
-    editor_input_budget = (
-        int(meta[6]) if meta[6] is not None else EDITOR_INPUT_BUDGET_TOKENS
-    )
+    output_budget = int(meta[5]) if meta[5] is not None else DEFAULT_OUTPUT_BUDGET_TOKENS
+    editor_input_budget = int(meta[6]) if meta[6] is not None else EDITOR_INPUT_BUDGET_TOKENS
     active_range = str(meta[7]) if meta[7] is not None else None
     execution_paths = paths.with_db_path(sample_db_path)
     effective_now = now_fn or default_now
@@ -2346,9 +2342,7 @@ def run_sample_chapters_in_db(
             log_context.log(
                 stage="sample",
                 outcome="started",
-                message=(
-                    f"sample chapter {chapter_num}: translating inside {sample_db_path}"
-                ),
+                message=(f"sample chapter {chapter_num}: translating inside {sample_db_path}"),
                 sample_db_path=str(sample_db_path),
             )
             heartbeat("sample", chapter_num)
@@ -2375,9 +2369,7 @@ def run_sample_chapters_in_db(
             log_context.log(
                 stage="sample",
                 outcome="completed",
-                message=(
-                    f"sample chapter {chapter_num}: completed inside {sample_db_path}"
-                ),
+                message=(f"sample chapter {chapter_num}: completed inside {sample_db_path}"),
                 sample_db_path=str(sample_db_path),
             )
     heartbeat("sample_completed", None)
@@ -2720,9 +2712,7 @@ def _run_locked(
                 lifecycle_obj._write_status("idle")
                 return awaiting_sample_summary(sample_presentation)
             requested_chapters = (
-                None
-                if sample_range is None
-                else list(range(sample_range[0], sample_range[1] + 1))
+                None if sample_range is None else list(range(sample_range[0], sample_range[1] + 1))
             )
             with (
                 closing(store.open_readonly(paths.db_path)) as conn,
