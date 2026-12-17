@@ -3017,6 +3017,12 @@ def run_translation(
     effective_now = now_fn or default_now
     effective_sleep = sleep_fn or time.sleep
     with lifecycle.RunnerLock(paths.lock_path, paths.status_path):
+        print(
+            f"retranslator ready: service={lifecycle.service_name_for_book(paths.book_path)} "
+            f"pid={os.getpid()}",
+            file=sys.stderr,
+            flush=True,
+        )
         return _run_locked(
             paths,
             translation_model=translation_model,
