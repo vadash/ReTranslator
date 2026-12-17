@@ -337,18 +337,21 @@ def _read_effective_glossary(
     )
 
 
-def _sanitize_tsv_cell(value: str) -> str:
+def sanitize_tsv_cell(value: str) -> str:
     return value.replace("\t", " ").replace("\r", " ").replace("\n", " ")
 
 
-def _render_glossary_text(rows: Sequence[GlossaryRow]) -> str:
-    lines = [
+def render_glossary_tsv(
+    rows: Sequence[GlossaryRow], *, include_header: bool = False
+) -> str:
+    lines = ["source\ttarget\ttype\tnotes"] if include_header else []
+    lines.extend(
         "\t".join(
-            _sanitize_tsv_cell(cell)
+            sanitize_tsv_cell(cell)
             for cell in (row.source, row.target, row.entity_type, row.notes)
         )
         for row in rows
-    ]
+    )
     return "\n".join(lines) + ("\n" if lines else "")
 
 
@@ -365,11 +368,11 @@ def export_glossary(
         store.read_transaction(conn),
     ):
         rows = _read_effective_glossary(conn, overrides)
-    atomic_write_text(paths.glossary_path, _render_glossary_text(rows))
+    atomic_write_text(paths.glossary_path, render_glossary_tsv(rows))
     return paths.glossary_path, len(rows)
 
 
-def _decode_prose(raw: str) -> str:
+def decode_prose(raw: str) -> str:
     parsed = parse_prose_json_list(raw)
     if parsed is not None:
         return "\n\n".join(parsed)
@@ -382,7 +385,7 @@ def _render_book_text(chapters: Sequence[tuple[str | None, str]]) -> str:
         parts: list[str] = []
         if heading:
             parts.append(heading)
-        parts.append(_decode_prose(raw_prose))
+        parts.append(decode_prose(raw_prose))
         chunks.append("\n\n".join(parts))
     if not chunks:
         return ""
@@ -563,7 +566,7 @@ def export_book(book_path: Path | str) -> ExportResult:
 
     txt_path = paths.output_txt_path(target_lang)
     atomic_write_text(txt_path, _render_book_text(chapters))
-    atomic_write_text(paths.glossary_path, _render_glossary_text(glossary_rows))
+    atomic_write_text(paths.glossary_path, render_glossary_tsv(glossary_rows))
     return ExportResult(
         txt_path=txt_path,
         glossary_path=paths.glossary_path,

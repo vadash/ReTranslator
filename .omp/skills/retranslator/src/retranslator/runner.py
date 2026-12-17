@@ -2433,37 +2433,20 @@ def _persist_run_settings(
     run_state: str | None = None,
     clear_quota_reset: bool = False,
 ) -> None:
-    assignments = [
-        "translation_model = ?",
-        "editor_model = ?",
-        "cheap_model = ?",
-        "target_lang = ?",
-        "no_review = ?",
-        "active_range = ?",
-    ]
-    params: list[object] = [
-        translation_model,
-        editor_model,
-        cheap_model,
-        target_lang,
-        int(no_review),
-        active_range,
-    ]
-    if run_state is not None:
-        assignments.append("run_state = ?")
-        params.append(run_state)
-    if clear_quota_reset:
-        assignments.append("quota_reset_at = NULL")
     with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
-        conn.execute(
-            f"UPDATE book_meta SET {', '.join(assignments)} WHERE id = 1",
-            params,
-        )
-        store.update_book_budgets(
+        store.update_book_run_settings(
             conn,
+            translation_model=translation_model,
+            editor_model=editor_model,
+            cheap_model=cheap_model,
+            target_lang=target_lang,
+            no_review=no_review,
             input_budget=input_budget,
-            editor_input_budget=editor_input_budget,
             output_budget=output_budget,
+            editor_input_budget=editor_input_budget,
+            active_range=active_range,
+            run_state=run_state,
+            clear_quota_reset=clear_quota_reset,
         )
 
 

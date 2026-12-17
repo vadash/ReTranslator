@@ -540,13 +540,12 @@ def load_calibration_samples(
     ]
 
 
-def update_book_budgets(
-    conn: sqlite3.Connection,
+def _budget_assignments(
     *,
     input_budget: int | None = None,
     editor_input_budget: int | None = None,
     output_budget: int | None = None,
-) -> None:
+) -> tuple[list[str], list[int]]:
     assignments: list[str] = []
     values: list[int] = []
     for column, value in (
@@ -560,6 +559,77 @@ def update_book_budgets(
             raise ValueError(f"{column} must be a positive integer")
         assignments.append(f"{column} = ?")
         values.append(value)
+    return assignments, values
+
+
+def update_book_budgets(
+    conn: sqlite3.Connection,
+    *,
+    input_budget: int | None = None,
+    editor_input_budget: int | None = None,
+    output_budget: int | None = None,
+) -> None:
+    assignments, values = _budget_assignments(
+        input_budget=input_budget,
+        editor_input_budget=editor_input_budget,
+        output_budget=output_budget,
+    )
+    if not assignments:
+        return
+    with _ambient_write_transaction(conn):
+        conn.execute(
+            f"UPDATE book_meta SET {', '.join(assignments)} WHERE id = 1",
+            tuple(values),
+        )
+
+
+_UNSET = object()
+
+
+def update_book_run_settings(
+    conn: sqlite3.Connection,
+    *,
+    translation_model: str | None = None,
+    editor_model: str | None = None,
+    cheap_model: str | None = None,
+    target_lang: str | None = None,
+    no_review: bool | None = None,
+    input_budget: int | None = None,
+    output_budget: int | None = None,
+    editor_input_budget: int | None = None,
+    active_range: str | None | object = _UNSET,
+    run_state: str | None = None,
+    clear_quota_reset: bool = False,
+) -> None:
+    assignments: list[str] = []
+    values: list[object] = []
+    for column, value in (
+        ("translation_model", translation_model),
+        ("editor_model", editor_model),
+        ("cheap_model", cheap_model),
+        ("target_lang", target_lang),
+    ):
+        if value is not None:
+            assignments.append(f"{column} = ?")
+            values.append(value)
+    if no_review is not None:
+        assignments.append("no_review = ?")
+        values.append(int(no_review))
+    budget_assignments, budget_values = _budget_assignments(
+        input_budget=input_budget,
+        editor_input_budget=editor_input_budget,
+        output_budget=output_budget,
+    )
+    assignments.extend(budget_assignments)
+    values.extend(budget_values)
+    if active_range is not _UNSET:
+        assignments.append("active_range = ?")
+        values.append(active_range)
+    if run_state is not None:
+        assignments.append("run_state = ?")
+        values.append(run_state)
+    if clear_quota_reset:
+        assignments.append("quota_reset_at = NULL")
     if not assignments:
         return
     with _ambient_write_transaction(conn):

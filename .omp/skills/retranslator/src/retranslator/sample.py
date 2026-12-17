@@ -1,6 +1,5 @@
 import json
 import os
-import re
 import sqlite3
 import subprocess
 from collections.abc import Callable, Sequence
@@ -9,23 +8,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from retranslator import export, glossary, lifecycle, store
+from retranslator import export, glossary, lifecycle, prepare, store
 from retranslator.constants import SECTION_KINDS
 
 SAMPLE_MAX_CHAPTERS = 3
 
 _SQLITE_SIDECAR_SUFFIXES = ("-journal", "-wal", "-shm")
-_NON_STORY_HEADING = re.compile(
-    r"^(?:内容简介|內容簡介|synopsis|аннотация|目录|目錄|table of contents|contents|"
-    r"оглавление|содержание|ps\s*[:：]|作者有话说|作者有話說|译者注|譯者注|"
-    r"author['’]s note|t/n\s*[:：]|примечание переводчика|"
-    r"上一章|下一章|返回目录|返回目錄|previous chapter|next chapter|back to contents|"
-    r"请收藏本站|請收藏本站|最新章节|最新章節|求收藏|求推荐|求推薦|"
-    r"vip\s*(?:章节|章節|chapter|下载)|(?:免费|免費)?(?:下载|下載)(?:本书|本書|全本)|"
-    r"(?:subscribe|buy|download)\s+(?:vip|the full (?:book|novel))|"
-    r"本书由|本書由|downloaded from\b|скачано с\b|https?://|www\.)",
-    re.IGNORECASE,
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,7 +143,7 @@ def select_sample_chapters(
             continue
         if str(section_kind) not in SECTION_KINDS:
             continue
-        if heading is not None and _NON_STORY_HEADING.match(str(heading).strip()):
+        if heading is not None and prepare.is_non_story_heading(str(heading)):
             continue
         selected.append(number)
         if len(selected) >= limit:
@@ -230,7 +218,7 @@ def _translated_chapter_block(
     if prose is None:
         raise ValueError(f"Chapter {chapter_num} has no translated prose in sample database")
     heading = str(row[0]) if row[0] not in (None, "") else None
-    return heading, export._decode_prose(str(prose))
+    return heading, export.decode_prose(str(prose))
 
 
 def _relevant_glossary_rows(
@@ -294,18 +282,6 @@ def _relevant_glossary_rows(
     return sorted(rows, key=lambda row: (export.normalize_source_key(row.source), row.source))
 
 
-def _render_sample_glossary(rows: Sequence[export.GlossaryRow]) -> str:
-    lines = ["source\ttarget\ttype\tnotes"]
-    lines.extend(
-        "\t".join(
-            export._sanitize_tsv_cell(cell)
-            for cell in (row.source, row.target, row.entity_type, row.notes)
-        )
-        for row in rows
-    )
-    return "\n".join(lines) + "\n"
-
-
 def export_sample_bundle(
     paths: store.WorkspacePaths,
     sample_chapters: Sequence[int],
@@ -341,7 +317,7 @@ def export_sample_bundle(
     )
     lifecycle.atomic_write_bytes(
         paths.sample_glossary_path,
-        _render_sample_glossary(glossary_rows).encode("utf-8"),
+        export.render_glossary_tsv(glossary_rows, include_header=True).encode("utf-8"),
     )
     return SampleBundleResult(
         sample_chapters=tuple(chapters),
@@ -448,7 +424,7 @@ def _collect_sample_usage(
         for row in chapter_rows:
             prose = row[1] if row[1] is not None else row[2]
             if prose is not None:
-                target_chars += len(export._decode_prose(str(prose)))
+                target_chars += len(export.decode_prose(str(prose)))
         source_row = conn.execute(
             f"SELECT COALESCE(SUM(length(text)), 0) FROM source_paragraphs "
             f"WHERE chapter_num IN ({placeholders})",
@@ -579,50 +555,6 @@ def generate_sample_locked(
     return _build_presentation(paths, chapters, rebuilt_export=False)
 
 
-def _apply_setting_overrides(
-    conn: sqlite3.Connection,
-    *,
-    translation_model: str | None,
-    editor_model: str | None,
-    cheap_model: str | None,
-    target_lang: str | None,
-    no_review: bool | None,
-    input_budget: int | None,
-    output_budget: int | None,
-    editor_input_budget: int | None,
-) -> None:
-    assignments: list[str] = []
-    values: list[object] = []
-    for column, value in (
-        ("translation_model", translation_model),
-        ("editor_model", editor_model),
-        ("cheap_model", cheap_model),
-        ("target_lang", target_lang),
-    ):
-        if value is not None:
-            assignments.append(f"{column} = ?")
-            values.append(value)
-    if no_review is not None:
-        assignments.append("no_review = ?")
-        values.append(int(no_review))
-    for column, value in (
-        ("input_budget", input_budget),
-        ("output_budget", output_budget),
-        ("editor_input_budget", editor_input_budget),
-    ):
-        if value is not None:
-            if value <= 0:
-                raise ValueError(f"{column} must be greater than zero")
-            assignments.append(f"{column} = ?")
-            values.append(value)
-    if not assignments:
-        return
-    conn.execute(
-        f"UPDATE book_meta SET {', '.join(assignments)} WHERE id = 1",
-        tuple(values),
-    )
-
-
 def approve_sample(book_path: Path | str) -> SampleApprovalResult:
     paths = store.WorkspacePaths.for_book(book_path)
     if not paths.db_path.is_file():
@@ -692,7 +624,7 @@ def reject_sample(
             or editor_input_budget is not None
         ):
             with store.write_transaction(conn):
-                _apply_setting_overrides(
+                store.update_book_run_settings(
                     conn,
                     translation_model=translation_model,
                     editor_model=editor_model,

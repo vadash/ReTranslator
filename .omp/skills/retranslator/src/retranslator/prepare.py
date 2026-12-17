@@ -524,6 +524,21 @@ def classify_section_heading(line: str) -> str | None:
     return None
 
 
+def is_non_story_heading(text: str) -> bool:
+    line = text.strip()
+    return any(
+        pattern.match(line)
+        for pattern in (
+            _SYNOPSIS,
+            _TOC,
+            _COMMENTARY,
+            _NAVIGATION,
+            _ADVERTISEMENT,
+            _DOWNLOAD,
+        )
+    )
+
+
 def _toc_end(lines: list[str], start: int) -> int:
     seen: set[str] = set()
     last_heading: int | None = None

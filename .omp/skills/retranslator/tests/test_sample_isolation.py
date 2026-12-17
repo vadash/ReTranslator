@@ -1,4 +1,5 @@
 import json
+import subprocess
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -20,7 +21,7 @@ from _proofread_harness import (
 
 from retranslator import export, lifecycle, runner, sample, store
 from retranslator.__main__ import main
-from retranslator.omp_client import OmpClient, WorkerQuotaError
+from retranslator.omp_client import OmpClient
 
 
 def _build_sample(paths, chapter_nums, worker):
@@ -56,34 +57,20 @@ class _SampleFakeClock:
         self.now += timedelta(seconds=seconds)
 
 
-class _QuotaOnceClient:
-    def __init__(self, inner, *, reset_at):
-        self.inner = inner
+class _QuotaOnceWorker(PipelineWorker):
+    def __init__(self, paths, *, reset_at):
+        super().__init__(paths)
         self.reset_at = reset_at
         self.failed = False
-        self.on_retry = None
 
-    def call_prose(self, *, model_selector, system_prompt_path, user_prompt, stage="draft"):
-        if not self.failed:
+    def __call__(self, argv, **kwargs):
+        if not self.failed and "--output-schema" not in argv:
             self.failed = True
-            raise WorkerQuotaError("quota exceeded", reset_at=self.reset_at, stage=stage)
-        return self.inner.call_prose(
-            model_selector=model_selector,
-            system_prompt_path=system_prompt_path,
-            user_prompt=user_prompt,
-            stage=stage,
-        )
-
-    def call_structured(
-        self, *, model_selector, system_prompt_path, user_prompt, schema_model, stage="align"
-    ):
-        return self.inner.call_structured(
-            model_selector=model_selector,
-            system_prompt_path=system_prompt_path,
-            user_prompt=user_prompt,
-            schema_model=schema_model,
-            stage=stage,
-        )
+            diagnostic = "HTTP 429 Too Many Requests"
+            if self.reset_at is not None:
+                diagnostic += f"\nReset-At: {self.reset_at.isoformat()}"
+            return subprocess.CompletedProcess(argv, 1, b"", diagnostic.encode("utf-8"))
+        return super().__call__(argv, **kwargs)
 
 
 def _write_selection_db(paths, chapters):
@@ -1160,9 +1147,9 @@ def test_pause_request_during_sample_build_stages_clean_paused_summary(
 
 def test_sample_generation_waits_for_quota_then_resumes(tmp_path):
     paths = make_paths(tmp_path, (("first quota sample",), ("second quota sample",)))
-    clock = _SampleFakeClock(datetime(2026, 12, 17, 12, 0, tzinfo=UTC))
+    clock = _SampleFakeClock(datetime(2099, 1, 1, 12, 0, tzinfo=UTC))
     reset_at = clock.now + timedelta(seconds=12)
-    worker = PipelineWorker(paths)
+    worker = _QuotaOnceWorker(paths, reset_at=reset_at)
     observed_states: list[tuple[object, object]] = []
 
     def sleep(seconds: float) -> None:
@@ -1170,11 +1157,10 @@ def test_sample_generation_waits_for_quota_then_resumes(tmp_path):
         meta = read_row(paths, "book_meta")
         observed_states.append((meta["run_state"], meta["quota_reset_at"]))
 
-    with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as inner:
-        quota_client = _QuotaOnceClient(inner, reset_at=reset_at)
+    with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
         result = runner.run_translation(
             paths.book_path,
-            client=quota_client,
+            client=client,
             no_review=True,
             now_fn=clock,
             sleep_fn=sleep,
@@ -1202,14 +1188,13 @@ def test_sample_generation_waits_for_quota_then_resumes(tmp_path):
 @pytest.mark.parametrize("offset", [None, -1])
 def test_sample_generation_pauses_on_quota_without_future_reset(tmp_path, offset):
     paths = make_paths(tmp_path, (("first quota pause",), ("second quota pause",)))
-    clock = _SampleFakeClock(datetime(2026, 12, 17, 12, 0, tzinfo=UTC))
+    clock = _SampleFakeClock(datetime(2099, 1, 1, 12, 0, tzinfo=UTC))
     reset_at = None if offset is None else clock.now + timedelta(seconds=offset)
-    worker = PipelineWorker(paths)
-    with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as inner:
-        quota_client = _QuotaOnceClient(inner, reset_at=reset_at)
+    worker = _QuotaOnceWorker(paths, reset_at=reset_at)
+    with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as client:
         result = runner.run_translation(
             paths.book_path,
-            client=quota_client,
+            client=client,
             no_review=True,
             now_fn=clock,
             sleep_fn=clock.sleep,
