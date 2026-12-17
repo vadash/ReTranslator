@@ -1,5 +1,6 @@
 import json
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -19,6 +20,7 @@ from _proofread_harness import (
 
 from retranslator import export, lifecycle, runner, sample, store
 from retranslator.__main__ import main
+from retranslator.omp_client import OmpClient, WorkerQuotaError
 
 
 def _build_sample(paths, chapter_nums, worker):
@@ -38,6 +40,49 @@ def _build_sample(paths, chapter_nums, worker):
                     worker_runner=worker,
                 )
             ),
+        )
+
+
+class _SampleFakeClock:
+    def __init__(self, start: datetime) -> None:
+        self.now = start
+        self.sleeps: list[float] = []
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += timedelta(seconds=seconds)
+
+
+class _QuotaOnceClient:
+    def __init__(self, inner, *, reset_at):
+        self.inner = inner
+        self.reset_at = reset_at
+        self.failed = False
+        self.on_retry = None
+
+    def call_prose(self, *, model_selector, system_prompt_path, user_prompt, stage="draft"):
+        if not self.failed:
+            self.failed = True
+            raise WorkerQuotaError("quota exceeded", reset_at=self.reset_at, stage=stage)
+        return self.inner.call_prose(
+            model_selector=model_selector,
+            system_prompt_path=system_prompt_path,
+            user_prompt=user_prompt,
+            stage=stage,
+        )
+
+    def call_structured(
+        self, *, model_selector, system_prompt_path, user_prompt, schema_model, stage="align"
+    ):
+        return self.inner.call_structured(
+            model_selector=model_selector,
+            system_prompt_path=system_prompt_path,
+            user_prompt=user_prompt,
+            schema_model=schema_model,
+            stage=stage,
         )
 
 
@@ -1039,3 +1084,151 @@ def test_run_translation_crash_mid_sample_build_leaves_book_clean_and_resumes(
     assert paths.sample_db.is_file()
     assert len(retry_worker.draft_models) == 2
     assert read_row(paths, "book_meta")["sample_status"] == "pending"
+
+
+def test_cli_translate_auto_prepares_ambiguous_fresh_book_and_translates(
+    tmp_path, monkeypatch, capsys
+):
+    book = write_book(tmp_path, (("A story begins.", "(注：可能是故事旁白。)"),))
+    paths = store.WorkspacePaths.for_book(book)
+    worker = PipelineWorker(paths)
+    install_worker(monkeypatch, worker)
+
+    assert (
+        main(
+            [
+                "translate",
+                str(book),
+                "--translation-model",
+                DRAFT_MODEL,
+                "--auto",
+                "--no-review",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    meta = read_row(paths, "book_meta")
+    assert meta["sample_status"] == "approved"
+    assert meta["auto_approve"] == 1
+    assert meta["content_version"] == 1
+    assert meta["run_state"] == "idle"
+    assert not paths.sample_db.exists()
+    assert not paths.sample_build_db.exists()
+    chapter = read_row(paths, "chapters", "WHERE chapter_num = 1")
+    assert chapter["translation_status"] == "translated"
+    assert chapter["final_prose"] is not None
+    assert "Перевод A story begins." in (chapter["final_prose"] or "")
+
+
+def test_pause_request_during_sample_build_stages_clean_paused_summary(
+    tmp_path, monkeypatch
+):
+    paths = make_paths(tmp_path, (("first pause sample",), ("second pause sample",)))
+    pause_written = []
+
+    def proofread_responder(root):
+        if not pause_written:
+            lifecycle.write_pause_request(paths.pause_request_path)
+            pause_written.append(True)
+
+    worker = PipelineWorker(paths, proofread_responder=proofread_responder)
+    install_worker(monkeypatch, worker)
+
+    result = runner.run_translation(paths.book_path)
+
+    meta = read_row(paths, "book_meta")
+    assert result.run_state == "paused"
+    assert result.awaiting_sample_approval is False
+    assert result.sample_presentation is None
+    assert result.chapters_translated == 0
+    assert meta["run_state"] == "paused"
+    assert meta["quota_reset_at"] is None
+    assert meta["sample_status"] == "none"
+    assert meta["sample_export_complete"] == 0
+    assert meta["content_version"] == 0
+    assert not paths.pause_request_path.exists()
+    assert not paths.sample_build_db.exists()
+    assert not paths.sample_db.exists()
+    assert len(worker.draft_models) == 1
+    for chapter_num in (1, 2):
+        chapter = read_row(paths, "chapters", "WHERE chapter_num = ?", (chapter_num,))
+        assert chapter["draft_prose"] is None
+        assert chapter["final_prose"] is None
+
+
+def test_sample_generation_waits_for_quota_then_resumes(tmp_path):
+    paths = make_paths(tmp_path, (("first quota sample",), ("second quota sample",)))
+    clock = _SampleFakeClock(datetime(2026, 12, 17, 12, 0, tzinfo=UTC))
+    reset_at = clock.now + timedelta(seconds=12)
+    worker = PipelineWorker(paths)
+    observed_states: list[tuple[object, object]] = []
+
+    def sleep(seconds: float) -> None:
+        clock.sleep(seconds)
+        meta = read_row(paths, "book_meta")
+        observed_states.append((meta["run_state"], meta["quota_reset_at"]))
+
+    with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as inner:
+        quota_client = _QuotaOnceClient(inner, reset_at=reset_at)
+        result = runner.run_translation(
+            paths.book_path,
+            client=quota_client,
+            no_review=True,
+            now_fn=clock,
+            sleep_fn=sleep,
+            pause_poll_interval=5,
+        )
+
+    meta = read_row(paths, "book_meta")
+    assert result.run_state == "idle"
+    assert result.awaiting_sample_approval is True
+    assert result.sample_presentation is not None
+    assert result.sample_presentation.sample_chapters == (1, 2)
+    assert meta["sample_status"] == "pending"
+    assert meta["run_state"] == "idle"
+    assert meta["quota_reset_at"] is None
+    assert clock.sleeps == pytest.approx([5, 5, 2])
+    assert observed_states
+    assert all(
+        state == ("waiting_quota", reset_at.isoformat()) for state in observed_states
+    )
+    assert worker.draft_models == [DRAFT_MODEL, DRAFT_MODEL]
+    assert paths.sample_db.is_file()
+    assert not paths.sample_build_db.exists()
+
+
+@pytest.mark.parametrize("offset", [None, -1])
+def test_sample_generation_pauses_on_quota_without_future_reset(tmp_path, offset):
+    paths = make_paths(tmp_path, (("first quota pause",), ("second quota pause",)))
+    clock = _SampleFakeClock(datetime(2026, 12, 17, 12, 0, tzinfo=UTC))
+    reset_at = None if offset is None else clock.now + timedelta(seconds=offset)
+    worker = PipelineWorker(paths)
+    with OmpClient(logs_dir=paths.logs_dir, subprocess_runner=worker) as inner:
+        quota_client = _QuotaOnceClient(inner, reset_at=reset_at)
+        result = runner.run_translation(
+            paths.book_path,
+            client=quota_client,
+            no_review=True,
+            now_fn=clock,
+            sleep_fn=clock.sleep,
+        )
+
+    meta = read_row(paths, "book_meta")
+    assert result.run_state == "paused"
+    assert result.awaiting_sample_approval is False
+    assert result.sample_presentation is None
+    assert meta["run_state"] == "paused"
+    assert meta["quota_reset_at"] is None
+    assert meta["sample_status"] == "none"
+    assert meta["sample_export_complete"] == 0
+    assert clock.sleeps == []
+    assert worker.draft_models == []
+    assert not paths.pause_request_path.exists()
+    assert not paths.sample_build_db.exists()
+    assert not paths.sample_db.exists()
+    for chapter_num in (1, 2):
+        chapter = read_row(paths, "chapters", "WHERE chapter_num = ?", (chapter_num,))
+        assert chapter["draft_prose"] is None
+        assert chapter["final_prose"] is None
