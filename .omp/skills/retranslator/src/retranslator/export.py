@@ -1,6 +1,4 @@
-import os
 import sqlite3
-import tempfile
 import unicodedata
 from collections.abc import Sequence
 from contextlib import closing
@@ -166,25 +164,7 @@ class ExportResult:
 
 
 def atomic_write_text(dest: Path, content: str) -> None:
-    destination = Path(dest)
-    fd, temp_name = tempfile.mkstemp(
-        prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
-    )
-    temp_path = Path(temp_name)
-    try:
-        try:
-            stream = os.fdopen(fd, "w", encoding="utf-8", newline="")
-        except BaseException:
-            os.close(fd)
-            raise
-        with stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temp_path, destination)
-    except BaseException:
-        temp_path.unlink(missing_ok=True)
-        raise
+    lifecycle.atomic_write_bytes(Path(dest), content.encode("utf-8"))
 
 
 def normalize_source_key(source: str) -> str:

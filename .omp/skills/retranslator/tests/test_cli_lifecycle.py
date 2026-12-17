@@ -686,3 +686,28 @@ def test_invalid_chapters_range_cli_fails_and_leaves_book_meta_untouched(tmp_pat
         assert dict(read_row(paths, "book_meta")) == before_meta
         assert paths.db_path.read_bytes() == before_bytes
         assert not paths.db_path.with_name(paths.db_path.name + "-journal").exists()
+
+
+def test_pause_succeeds_while_runner_holds_lock_before_db_created(tmp_path):
+    book_path = tmp_path / "fresh.txt"
+    book_path.write_text("Chapter 1\n\nBody\n", encoding="utf-8")
+    paths = store.WorkspacePaths.for_book(book_path)
+    assert not paths.db_path.exists()
+
+    with lifecycle.RunnerLock(paths.lock_path, paths.status_path):
+        lifecycle.write_runner_status(
+            paths.status_path,
+            lifecycle.RunnerStatus(
+                pid=os.getpid(),
+                service_name=lifecycle.service_name_for_book(book_path),
+                chapter_num=None,
+                stage="preparing",
+                started_at="2026-12-17T00:00:00+00:00",
+                updated_at="2026-12-17T00:00:00+00:00",
+            ),
+        )
+        result = runner.pause_book(book_path)
+    assert result.mode == "sentinel"
+    assert result.pause_request_path == paths.pause_request_path
+    assert lifecycle.has_pause_request(paths.pause_request_path)
+    assert not paths.db_path.exists()

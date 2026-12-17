@@ -200,13 +200,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 chapters_range=args.chapters,
             )
             print(run_summary.format_summary())
-            for warning in run_summary.warnings:
-                print(f"warning: {warning}", file=sys.stderr)
             return 0
         if args.command == "pause":
-            result = pause_book(args.book)
-            if result.mode == "sentinel":
-                active = result.active_status
+            pause_result = pause_book(args.book)
+            if pause_result.mode == "sentinel":
+                active = pause_result.active_status
                 if active is not None:
                     print(
                         f"Pause requested for active runner pid={active.pid} "
@@ -214,10 +212,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 else:
                     print("Pause requested for active runner (status unavailable).")
-                if result.pause_request_path is not None:
-                    print(f"Pause request: {result.pause_request_path}")
+                if pause_result.pause_request_path is not None:
+                    print(f"Pause request: {pause_result.pause_request_path}")
             else:
-                print(f"Runner paused (run_state={result.run_state}).")
+                print(f"Runner paused (run_state={pause_result.run_state}).")
             return 0
         if args.command == "status":
             status = get_status(args.book)

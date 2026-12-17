@@ -300,17 +300,17 @@ def _parse_reset_value(key: str, value: object, now: datetime) -> datetime | Non
                 return None
             return now + timedelta(seconds=seconds)
         try:
-            parsed = datetime.fromtimestamp(seconds, UTC)
+            parsed_ts = datetime.fromtimestamp(seconds, UTC)
         except (OverflowError, OSError, ValueError):
             return None
-        return parsed if parsed > now else None
+        return parsed_ts if parsed_ts > now else None
     if isinstance(value, str):
-        parsed = _parse_iso_timestamp(value)
-        if parsed is not None:
-            return parsed if parsed > now else None
-        seconds = _parse_duration_text(value, allow_bare_seconds=relative)
-        if seconds is not None and seconds > 0:
-            return now + timedelta(seconds=seconds)
+        parsed_iso = _parse_iso_timestamp(value)
+        if parsed_iso is not None:
+            return parsed_iso if parsed_iso > now else None
+        duration = _parse_duration_text(value, allow_bare_seconds=relative)
+        if duration is not None and duration > 0:
+            return now + timedelta(seconds=duration)
     return None
 
 

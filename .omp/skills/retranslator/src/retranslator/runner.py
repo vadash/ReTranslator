@@ -223,10 +223,10 @@ def _sentinel_pause_result(paths: store.WorkspacePaths) -> PauseResult:
 
 def pause_book(book_path: Path | str) -> PauseResult:
     paths = store.WorkspacePaths.for_book(book_path)
-    if not paths.db_path.is_file():
-        raise FileNotFoundError(f"Prepared workspace database not found: {paths.db_path}")
     if lifecycle.is_lock_held(paths.lock_path):
         return _sentinel_pause_result(paths)
+    if not paths.db_path.is_file():
+        raise FileNotFoundError(f"Prepared workspace database not found: {paths.db_path}")
     try:
         with lifecycle.RunnerLock(paths.lock_path, paths.status_path):
             with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
@@ -428,9 +428,15 @@ def _halt_chapter(
     *,
     stage: str,
     exc: BaseException,
+    attempts: int | None = None,
 ) -> None:
     log_path = exc.log_path if isinstance(exc, WorkerError) else None
-    attempts = exc.attempts if isinstance(exc, WorkerError) else None
+    resolved_attempts = (
+        attempts
+        if attempts is not None
+        else (exc.attempts if isinstance(exc, WorkerError) else None)
+    )
+    attempts = resolved_attempts
     log_context.log(
         stage=stage,
         outcome="halted",
@@ -1714,7 +1720,14 @@ def translate_chapter(
                     on_overflow_fallback=log_memory_fallback,
                 )
         except (WorkerError, AlignmentInvariantError, DraftFormatError) as exc:
-            _halt_chapter(log_context, paths, stage=stage, exc=exc)
+            structural_attempts = (
+                max((section.attempts for section in live_sections), default=0) or None
+                if not isinstance(exc, WorkerError)
+                else None
+            )
+            _halt_chapter(
+                log_context, paths, stage=stage, exc=exc, attempts=structural_attempts
+            )
             raise RunnerHaltError(
                 str(exc),
                 stage=stage,
@@ -1893,6 +1906,7 @@ def translate_chapter(
                 edit_section = edit_sections[index]
                 if edit_section.prose is None:
                     stage = "proofread"
+                    notify_status("proofread")
                     edit_section.attempts += 1
                     try:
                         proofread = proofread_section(
@@ -1923,6 +1937,7 @@ def translate_chapter(
                                 str(exc),
                                 log_path=trunc_exc.log_path,
                                 stage=trunc_exc.stage,
+                                attempts=trunc_exc.attempts,
                             ) from exc
                         log_context.log(
                             stage="proofread",
@@ -2052,7 +2067,12 @@ def translate_chapter(
             on_overflow_fallback=log_memory_fallback,
         )
     except (WorkerError, AlignmentInvariantError, ProofreadFormatError) as exc:
-        _halt_chapter(log_context, paths, stage=stage, exc=exc)
+        structural_attempts = (
+            max((edit_section.attempts for edit_section in edit_sections), default=0) or None
+            if not isinstance(exc, WorkerError)
+            else None
+        )
+        _halt_chapter(log_context, paths, stage=stage, exc=exc, attempts=structural_attempts)
         raise RunnerHaltError(
             str(exc),
             stage=stage,

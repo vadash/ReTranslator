@@ -619,8 +619,8 @@ def test_atomic_write_replaces_via_same_directory_temp_with_fsync_before_replace
         assert destination.read_bytes() == b"old"
         return real_replace(src, dst)
 
-    monkeypatch.setattr(export.os, "fsync", tracking_fsync)
-    monkeypatch.setattr(export.os, "replace", tracking_replace)
+    monkeypatch.setattr(os, "fsync", tracking_fsync)
+    monkeypatch.setattr(os, "replace", tracking_replace)
 
     export.atomic_write_text(destination, content)
 
@@ -639,7 +639,7 @@ def test_atomic_write_failure_removes_temp_and_preserves_destination(
     def fail(*args):
         raise OSError("simulated failure")
 
-    monkeypatch.setattr(export.os, failing_call, fail)
+    monkeypatch.setattr(os, failing_call, fail)
 
     with pytest.raises(OSError, match="simulated failure"):
         export.atomic_write_text(destination, "new text")

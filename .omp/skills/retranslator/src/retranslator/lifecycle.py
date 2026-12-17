@@ -87,9 +87,12 @@ class RunnerStatus:
         )
 
 
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, raw_temp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw_temp = tempfile.mkstemp(
+        prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
+    )
     temp_path = Path(raw_temp)
     open_fd: int | None = fd
     try:
@@ -99,7 +102,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp_path, path)
+        os.replace(temp_path, destination)
     except BaseException:
         if open_fd is not None:
             os.close(open_fd)
@@ -109,7 +112,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 
 def write_runner_status(path: Path, status: RunnerStatus) -> None:
     payload = json.dumps(status.to_dict(), ensure_ascii=False).encode("utf-8")
-    _atomic_write_bytes(path, payload)
+    atomic_write_bytes(path, payload)
 
 
 def read_runner_status(path: Path) -> RunnerStatus | None:
@@ -228,7 +231,7 @@ def is_lock_held(lock_path: Path) -> bool:
 
 def write_pause_request(path: Path) -> None:
     payload = datetime.now(UTC).isoformat().encode("utf-8")
-    _atomic_write_bytes(path, payload)
+    atomic_write_bytes(path, payload)
 
 
 def has_pause_request(path: Path) -> bool:
