@@ -1,0 +1,74 @@
+[
+  {
+    "query": "/retranslator status C:\\books\\way_of_kings.txt",
+    "should_trigger": true
+  },
+  {
+    "query": "Translate the full-length novel at D:\\novels\\dune.txt into Russian with ReTranslator. I want to see a sample before production starts, and keep my current directory unchanged.",
+    "should_trigger": true
+  },
+  {
+    "query": "My ReTranslator run for books/elantris.txt halted overnight after chapter 41. Can you diagnose the failure from the logs and resume it?",
+    "should_trigger": true
+  },
+  {
+    "query": "Pause the background ReTranslator translation of books/mistborn.txt so I can edit style.md, then confirm the pause was requested.",
+    "should_trigger": true
+  },
+  {
+    "query": "Export the latest readable translation and glossary for the book workspace at C:\\books\\hyperion.txt so I can send it to my proofreader.",
+    "should_trigger": true
+  },
+  {
+    "query": "I have a 380-chapter Chinese web novel at E:\\translations\\xianxia.txt and want to translate it to English chapter by chapter into a ReTranslator workspace with consistent names and a glossary.",
+    "should_trigger": true
+  },
+  {
+    "query": "Check whether the ReTranslator job for books/name_of_the_wind.txt is still alive and how many chapters are translated; report stale export status too.",
+    "should_trigger": true
+  },
+  {
+    "query": "Resume the ReTranslator book books/war_and_peace.txt from chapter 51 onward with Proofreading enabled, but don't change the models already saved.",
+    "should_trigger": true
+  },
+  {
+    "query": "I rejected the sample translation for books/foundation.txt. Apply my glossary-overrides.tsv and regenerate the sample with the updated preferences.",
+    "should_trigger": true
+  },
+  {
+    "query": "Translate this short snippet into Russian for a caption: 'The night was dark and the river silent.'",
+    "should_trigger": false
+  },
+  {
+    "query": "Proofread this single paragraph for grammar, tone, and punctuation: 'She walks into the room and see the letter on the table.'",
+    "should_trigger": false
+  },
+  {
+    "query": "Why is SQLite throwing 'database is locked' when two Python threads write to the same book.db file? Show me the fix.",
+    "should_trigger": false
+  },
+  {
+    "query": "How can I see which background processes are running with `omp ps`, including CPU and memory usage?",
+    "should_trigger": false
+  },
+  {
+    "query": "My Python script that parses a CSV of book metadata crashes with UnicodeDecodeError. Help me debug the traceback.",
+    "should_trigger": false
+  },
+  {
+    "query": "Translate these three menu labels into German for our app locale: Save, Cancel, Export.",
+    "should_trigger": false
+  },
+  {
+    "query": "Can you review the writing style and pacing of this one-page short story translation I wrote? Tell me what to improve.",
+    "should_trigger": false
+  },
+  {
+    "query": "Explain how to export a PostgreSQL table to CSV with psql, including column headers.",
+    "should_trigger": false
+  },
+  {
+    "query": "My systemd service keeps restarting because restart=no isn't working. How do I check its status and logs?",
+    "should_trigger": false
+  }
+]

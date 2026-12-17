@@ -18,6 +18,8 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 SKILL_DIR = Path(__file__).resolve().parents[1]
 COMMAND_PATH = REPO_ROOT / ".omp" / "commands" / "retranslator.md"
 SKILL_PATH = SKILL_DIR / "SKILL.md"
+EVALS_PATH = SKILL_DIR / "evals" / "evals.json"
+TRIGGER_EVALS_PATH = SKILL_DIR / "evals" / "trigger_evals.json"
 
 REQUIRED_FLAGS = (
     "--translation-model",
@@ -278,6 +280,85 @@ def test_skill_documents_operations_and_flag_semantics():
     assert "status <book.txt>" in content
     assert "pause <book.txt>" in content
     assert "export <book.txt>" in content
+
+
+def test_evals_manifest_matches_schema_and_covers_manager_paths():
+    payload = json.loads(EVALS_PATH.read_text(encoding="utf-8"))
+
+    assert set(payload) == {"skill_name", "evals"}
+    assert payload["skill_name"] == "retranslator"
+    evals = payload["evals"]
+    assert isinstance(evals, list) and len(evals) >= 5
+
+    ids: list[int] = []
+    prompts: set[str] = set()
+    corpus_parts: list[str] = []
+    for item in evals:
+        assert set(item) == {"id", "prompt", "expected_output", "files", "expectations"}
+        assert type(item["id"]) is int
+        ids.append(item["id"])
+        assert isinstance(item["prompt"], str) and item["prompt"].strip()
+        assert item["prompt"] not in prompts
+        prompts.add(item["prompt"])
+        assert isinstance(item["expected_output"], str) and item["expected_output"].strip()
+        assert isinstance(item["files"], list)
+        assert all(isinstance(path, str) for path in item["files"])
+        assert isinstance(item["expectations"], list) and item["expectations"]
+        assert all(isinstance(text, str) and text.strip() for text in item["expectations"])
+        corpus_parts.extend([item["prompt"], item["expected_output"], *item["expectations"]])
+
+    assert len(ids) == len(set(ids))
+    corpus = "\n".join(corpus_parts).lower()
+    for phrase in (
+        "dual liveness",
+        "without `cd`",
+        "sample/original.txt",
+        "sample/translation.txt",
+        "sample/glossary.tsv",
+        "q69",
+        "last_error_stage",
+        "last_error_message",
+        "last_error_log_path",
+        "runner.lock",
+        "pause.request",
+        "glossary-overrides.tsv",
+        "mode=ro",
+        "retranslator-<book-slug>",
+        "hold=persist",
+        "restart=no",
+        "book.db",
+        "status",
+        "pause",
+        "export",
+    ):
+        assert phrase in corpus, f"evals manifest missing required scenario coverage: {phrase}"
+
+
+def test_trigger_evals_manifest_matches_schema_and_balance():
+    payload = json.loads(TRIGGER_EVALS_PATH.read_text(encoding="utf-8"))
+
+    assert isinstance(payload, list)
+    assert 16 <= len(payload) <= 20
+
+    queries: list[str] = []
+    positives = 0
+    negatives = 0
+    for item in payload:
+        assert set(item) == {"query", "should_trigger"}
+        assert isinstance(item["query"], str) and item["query"].strip()
+        assert isinstance(item["should_trigger"], bool)
+        queries.append(item["query"])
+        if item["should_trigger"]:
+            positives += 1
+        else:
+            negatives += 1
+
+    assert len(queries) == len(set(queries))
+    assert 8 <= positives <= 10
+    assert 8 <= negatives <= 10
+    combined = "\n".join(queries).lower()
+    for topic in ("/retranslator", "status", "pause", "export", "sample"):
+        assert topic in combined
 
 
 def test_run_translation_emits_ready_line_to_stderr(tmp_path, capsys):
