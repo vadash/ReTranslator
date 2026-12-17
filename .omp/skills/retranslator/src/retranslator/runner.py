@@ -2289,8 +2289,6 @@ def _run_locked(
     verify_backup_fn: Callable[[sqlite3.Connection], None] | None = None,
     regenerate: bool = False,
 ) -> RunSummary:
-    if regenerate and chapters_range is None:
-        raise ValueError("--regenerate requires --chapters <range>")
     lifecycle_obj: _RunLifecycle | None = None
     results: list[ChapterRunResult] = []
     published_catchup = False
@@ -2303,8 +2301,6 @@ def _run_locked(
         except export.OverridesValidationError as exc:
             _log_override_pause(paths, chapter_num=None, exc=exc)
             raise
-        if regenerate and not paths.db_path.is_file():
-            raise ValueError("Cannot regenerate an unprepared book; prepare it first")
         if not paths.db_path.is_file():
             if not translation_model:
                 raise ValueError("New books require --translation-model")
@@ -2540,6 +2536,15 @@ def _run_locked(
                         "WHERE chapter_num BETWEEN ? AND ? AND origin != 'seed'",
                         (range_start, range_end),
                     ).rowcount
+                    pending = [
+                        int(row[0])
+                        for row in conn.execute(
+                            "SELECT chapter_num FROM chapters "
+                            "WHERE chapter_num BETWEEN ? AND ? AND origin != 'seed' "
+                            "ORDER BY chapter_num",
+                            (range_start, range_end),
+                        )
+                    ]
                     skipped_row = conn.execute(
                         "SELECT COUNT(*) FROM chapters "
                         "WHERE chapter_num BETWEEN ? AND ? AND origin = 'seed'",
@@ -2557,33 +2562,6 @@ def _run_locked(
                     marked_count=marked,
                     skipped_seed_count=skipped,
                 )
-                with (
-                    closing(store.open_readonly(paths.db_path)) as conn,
-                    store.read_transaction(conn),
-                ):
-                    if no_review:
-                        pending = [
-                            row[0]
-                            for row in conn.execute(
-                                "SELECT chapter_num FROM chapters WHERE origin != 'seed' "
-                                "AND chapter_num BETWEEN ? AND ? "
-                                "AND (translation_status = 'pending' OR needs_regen = 1) "
-                                "ORDER BY chapter_num",
-                                (range_start, range_end),
-                            )
-                        ]
-                    else:
-                        pending = [
-                            row[0]
-                            for row in conn.execute(
-                                "SELECT chapter_num FROM chapters WHERE origin != 'seed' "
-                                "AND chapter_num BETWEEN ? AND ? "
-                                "AND (translation_status = 'pending' OR needs_regen = 1 "
-                                "OR (translation_status = 'translated' AND needs_regen = 0 "
-                                "AND proofread_status = 'pending')) ORDER BY chapter_num",
-                                (range_start, range_end),
-                            )
-                        ]
                 lifecycle_obj.chapter_num = pending[0] if pending else None
             else:
                 _maybe_run_scheduled_backup(
