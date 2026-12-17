@@ -9,8 +9,9 @@ from retranslator.constants import (
     EDITOR_INPUT_BUDGET_TOKENS,
 )
 from retranslator.export import export_book, get_status
+from retranslator.lifecycle import RunnerLockError
 from retranslator.prepare import prepare_book
-from retranslator.runner import run_translation
+from retranslator.runner import pause_book, run_translation
 from retranslator.sectioning import parse_token_budget
 
 
@@ -114,6 +115,18 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="TOKENS",
         help="Editor input token budget override for this book.",
     )
+    translate.add_argument(
+        "--chapters",
+        default=None,
+        metavar="RANGE",
+        help="Chapter or inclusive chapter range to translate (for example 5 or 101-150).",
+    )
+
+    pause = subparsers.add_parser(
+        "pause",
+        help="Request a running runner to pause, or mark an idle book paused.",
+    )
+    pause.add_argument("book", help="Path to the source book TXT.")
 
     status = subparsers.add_parser(
         "status", help="Read workspace status directly without modifying book.db."
@@ -184,8 +197,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                 editor_input_budget=(
                     parse_token_budget(args.editor_input) if args.editor_input is not None else None
                 ),
+                chapters_range=args.chapters,
             )
             print(run_summary.format_summary())
+            for warning in run_summary.warnings:
+                print(f"warning: {warning}", file=sys.stderr)
+            return 0
+        if args.command == "pause":
+            result = pause_book(args.book)
+            if result.mode == "sentinel":
+                active = result.active_status
+                if active is not None:
+                    print(
+                        f"Pause requested for active runner pid={active.pid} "
+                        f"stage={active.stage} chapter={active.chapter_num}"
+                    )
+                else:
+                    print("Pause requested for active runner (status unavailable).")
+                if result.pause_request_path is not None:
+                    print(f"Pause request: {result.pause_request_path}")
+            else:
+                print(f"Runner paused (run_state={result.run_state}).")
             return 0
         if args.command == "status":
             status = get_status(args.book)
@@ -200,6 +232,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Wrote {result.glossary_entry_count} glossary entries to {result.glossary_path}")
             return 0
         parser.error(f"Unknown command: {args.command}")
+    except RunnerLockError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     # CLI boundary converts any command failure into a clear non-zero exit.
     except Exception as exc:  # noqa: BLE001
         print(f"error: {exc}", file=sys.stderr)

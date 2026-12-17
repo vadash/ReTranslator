@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from retranslator import export, store
+from retranslator import export, lifecycle, store
 
 
 def _execute(paths, sql, params=()):
@@ -269,6 +269,11 @@ def test_get_status_reports_all_fields_and_uses_canonical_proofreading_term(tmp_
     assert status.last_error_stage == "proofreading"
     assert status.last_error_message == "worker failed"
     assert status.last_error_log_path == "logs/runner.log"
+    assert status.active_range is None
+    assert status.service_name == lifecycle.service_name_for_book(book)
+    assert status.runner_lock_held is False
+    assert status.runner_status is None
+    assert status.abrupt_stop_detected is False
 
     data = status.to_dict()
     assert data["book_path"] == str(book.resolve())
@@ -276,8 +281,13 @@ def test_get_status_reports_all_fields_and_uses_canonical_proofreading_term(tmp_
     assert data["db_path"] == str(paths.db_path)
     assert data["target_lang"] == "de"
     assert data["open_advisory_count"] == 4
+    assert data["active_range"] is None
+    assert data["service_name"] == lifecycle.service_name_for_book(book)
+    assert data["runner_lock_held"] is False
+    assert data["runner_status"] is None
+    assert data["abrupt_stop_detected"] is False
     assert json.loads(json.dumps(data)) == data
-    assert len(data) == 31
+    assert len(data) == 36
 
     formatted = status.format_status()
     assert "Proofreading" in formatted

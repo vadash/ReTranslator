@@ -7,7 +7,7 @@ from contextlib import closing
 from dataclasses import dataclass, fields
 from pathlib import Path
 
-from retranslator import store
+from retranslator import lifecycle, store
 from retranslator.constants import ENTITY_TYPES
 from retranslator.translation import parse_prose_json_list
 
@@ -61,12 +61,22 @@ class BookStatus:
     last_error_stage: str | None
     last_error_message: str | None
     last_error_log_path: str | None
+    active_range: str | None = None
+    service_name: str = ""
+    runner_lock_held: bool = False
+    runner_status: lifecycle.RunnerStatus | None = None
+    abrupt_stop_detected: bool = False
 
     def to_dict(self) -> dict[str, object]:
         result: dict[str, object] = {}
         for field in fields(self):
             value = getattr(self, field.name)
-            result[field.name] = str(value) if isinstance(value, Path) else value
+            if isinstance(value, Path):
+                result[field.name] = str(value)
+            elif isinstance(value, lifecycle.RunnerStatus):
+                result[field.name] = value.to_dict()
+            else:
+                result[field.name] = value
         return result
 
     def format_status(self) -> str:
@@ -78,6 +88,7 @@ class BookStatus:
             f"Workspace: {self.workspace_dir}",
             f"Database: {self.db_path}",
             f"Run state: {self.run_state}",
+            f"Active range: {self.active_range or '(all)'}",
             f"Target language: {self.target_lang}",
             (
                 "Translation: "
@@ -122,6 +133,27 @@ class BookStatus:
                 f"log={self.last_error_log_path or '(none)'}"
             ),
         ]
+        if self.runner_lock_held:
+            if self.runner_status is not None:
+                live = self.runner_status
+                lines.append(
+                    f"Active runner: pid={live.pid} stage={live.stage} "
+                    f"chapter={live.chapter_num} service={live.service_name}"
+                )
+            else:
+                lines.append("Active runner: runner lock held (status unavailable)")
+        if self.abrupt_stop_detected:
+            if self.runner_status is not None:
+                last = self.runner_status
+                lines.append(
+                    "Abrupt stop detected: dead runner (runner lock not held); "
+                    f"last status pid={last.pid} stage={last.stage} chapter={last.chapter_num}"
+                )
+            else:
+                lines.append(
+                    "Abrupt stop detected: dead runner "
+                    "(run_state=running, runner lock not held)"
+                )
         return "\n".join(lines)
 
 
@@ -261,6 +293,12 @@ def load_style_guide(style_path: Path) -> str:
 def _connect_and_check(paths: store.WorkspacePaths) -> None:
     if not paths.db_path.is_file():
         raise FileNotFoundError(f"Prepared workspace database not found: {paths.db_path}")
+    journal_path = paths.db_path.with_name(paths.db_path.name + "-journal")
+    if journal_path.exists() and not lifecycle.is_lock_held(paths.lock_path):
+        # A read-only SQLite connection cannot roll back a hot rollback journal.
+        # Opening a writer connection recovers the dead transaction before the read.
+        with closing(store.open_writer(paths.db_path)) as conn:
+            conn.execute("SELECT 1 FROM book_meta WHERE id = 1").fetchone()
 
 
 def _read_effective_glossary(
@@ -335,7 +373,7 @@ def get_status(book_path: Path | str) -> BookStatus:
             "SELECT run_state, target_lang, translation_model, editor_model, "
             "cheap_model, content_version, published_version, overrides_sha256, "
             "quota_reset_at, last_error_stage, last_error_message, "
-            "last_error_log_path FROM book_meta WHERE id = 1"
+            "last_error_log_path, active_range FROM book_meta WHERE id = 1"
         ).fetchone()
         if meta is None:
             raise ValueError("Book metadata row is missing; book is not prepared")
@@ -381,7 +419,9 @@ def get_status(book_path: Path | str) -> BookStatus:
         last_error_stage,
         last_error_message,
         last_error_log_path,
+        raw_active_range,
     ) = meta
+    active_range = str(raw_active_range) if raw_active_range is not None else None
     (
         total_chapters,
         translated_chapters,
@@ -394,6 +434,9 @@ def get_status(book_path: Path | str) -> BookStatus:
     open_review_advisories, open_review_blocking = review_counts
     txt_stale = published_version < content_version
     glossary_stale = txt_stale or overrides_sha256_db != disk_hash
+    runner_lock_held = lifecycle.is_lock_held(paths.lock_path)
+    runner_status = lifecycle.read_runner_status(paths.status_path)
+    abrupt_stop_detected = run_state == "running" and not runner_lock_held
     return BookStatus(
         book_path=paths.book_path,
         workspace_dir=paths.workspace_dir,
@@ -426,6 +469,11 @@ def get_status(book_path: Path | str) -> BookStatus:
         last_error_stage=last_error_stage,
         last_error_message=last_error_message,
         last_error_log_path=last_error_log_path,
+        active_range=active_range,
+        service_name=lifecycle.service_name_for_book(paths.book_path),
+        runner_lock_held=runner_lock_held,
+        runner_status=runner_status,
+        abrupt_stop_detected=abrupt_stop_detected,
     )
 
 

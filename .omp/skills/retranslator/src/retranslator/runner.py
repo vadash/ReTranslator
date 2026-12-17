@@ -111,12 +111,26 @@ class RunSummary:
     diagnostics_logged: int
     run_state: str = "idle"
     abrupt_stop_status: lifecycle.RunnerStatus | None = None
+    active_range: str | None = None
+    warnings: tuple[str, ...] = ()
 
     def format_summary(self) -> str:
         lines = [
             f"Translated {self.chapters_translated} chapters: {self.book_path}",
             f"Advisory diagnostics: {self.diagnostics_logged}",
         ]
+        if self.active_range is not None:
+            lines.append(f"Active range: {self.active_range}")
+        if self.abrupt_stop_status is not None:
+            prior = self.abrupt_stop_status
+            lines.append(
+                f"Recovered abrupt stop: prior pid={prior.pid} stage={prior.stage} "
+                f"chapter={prior.chapter_num}"
+            )
+        for warning in self.warnings:
+            lines.append(f"Warning: {warning}")
+        if self.run_state != "idle":
+            lines.append(f"Run state: {self.run_state}")
         if self.published:
             lines.extend([f"Published: {self.txt_path}", f"Glossary: {self.glossary_path}"])
         else:
@@ -125,6 +139,112 @@ class RunSummary:
 
 
 RunResult = RunSummary
+
+
+@dataclass(frozen=True, slots=True)
+class PauseResult:
+    book_path: Path
+    mode: str
+    run_state: str
+    active_status: lifecycle.RunnerStatus | None
+    pause_request_path: Path | None
+
+
+def _parse_chapter_number(token: str, spec: str) -> int:
+    if not token or not token.isascii() or not token.isdigit():
+        raise ValueError(f"Invalid chapter range {spec!r}; expected N or START-END")
+    value = int(token)
+    if value < 1:
+        raise ValueError(f"Invalid chapter range {spec!r}; chapter numbers start at 1")
+    return value
+
+
+def format_chapter_range(start: int, end: int) -> str:
+    if isinstance(start, bool) or not isinstance(start, int) or start < 1:
+        raise ValueError("start chapter must be a positive integer")
+    if isinstance(end, bool) or not isinstance(end, int) or end < 1:
+        raise ValueError("end chapter must be a positive integer")
+    if start > end:
+        raise ValueError(f"start chapter {start} exceeds end chapter {end}")
+    return f"{start}-{end}"
+
+
+def parse_chapter_range(spec: str, *, max_chapter: int | None = None) -> tuple[int, int]:
+    text = spec.strip()
+    if not text:
+        raise ValueError("Chapter range must not be empty")
+    parts = text.split("-")
+    if len(parts) == 1:
+        start = _parse_chapter_number(parts[0], spec)
+        end = start
+    elif len(parts) == 2:
+        start = _parse_chapter_number(parts[0], spec)
+        end = _parse_chapter_number(parts[1], spec)
+    else:
+        raise ValueError(f"Invalid chapter range {spec!r}; expected N or START-END")
+    if start > end:
+        raise ValueError(
+            f"Invalid chapter range {spec!r}; start chapter {start} exceeds end chapter {end}"
+        )
+    if max_chapter is not None:
+        if isinstance(max_chapter, bool) or not isinstance(max_chapter, int) or max_chapter < 1:
+            raise ValueError("max_chapter must be a positive integer")
+        if end > max_chapter:
+            raise ValueError(
+                f"Chapter range {format_chapter_range(start, end)} exceeds book chapter "
+                f"count {max_chapter}"
+            )
+    return start, end
+
+
+def _read_book_run_state(paths: store.WorkspacePaths) -> str:
+    with closing(store.open_readonly(paths.db_path)) as conn, store.read_transaction(conn):
+        row = conn.execute("SELECT run_state FROM book_meta WHERE id = 1").fetchone()
+    if row is None:
+        raise ValueError("Book metadata row is missing; book is not prepared")
+    return str(row[0] or "idle")
+
+
+def _sentinel_pause_result(paths: store.WorkspacePaths) -> PauseResult:
+    lifecycle.write_pause_request(paths.pause_request_path)
+    active = lifecycle.read_runner_status(paths.status_path)
+    try:
+        current_state = _read_book_run_state(paths)
+    except (OSError, sqlite3.Error, ValueError):
+        current_state = "running"
+    return PauseResult(
+        book_path=paths.book_path,
+        mode="sentinel",
+        run_state=current_state,
+        active_status=active,
+        pause_request_path=paths.pause_request_path,
+    )
+
+
+def pause_book(book_path: Path | str) -> PauseResult:
+    paths = store.WorkspacePaths.for_book(book_path)
+    if not paths.db_path.is_file():
+        raise FileNotFoundError(f"Prepared workspace database not found: {paths.db_path}")
+    if lifecycle.is_lock_held(paths.lock_path):
+        return _sentinel_pause_result(paths)
+    try:
+        with lifecycle.RunnerLock(paths.lock_path, paths.status_path):
+            with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
+                cursor = conn.execute(
+                    "UPDATE book_meta SET run_state = 'paused', quota_reset_at = NULL WHERE id = 1"
+                )
+                if cursor.rowcount == 0:
+                    raise ValueError("Book metadata row is missing; book is not prepared")
+            lifecycle.clear_pause_request(paths.pause_request_path)
+    except lifecycle.RunnerLockError:
+        return _sentinel_pause_result(paths)
+    return PauseResult(
+        book_path=paths.book_path,
+        mode="direct",
+        run_state="paused",
+        active_status=None,
+        pause_request_path=None,
+    )
 
 
 def compute_char_ratio(
@@ -622,6 +742,8 @@ def _build_run_summary(
     target_lang: str,
     run_state: str,
     abrupt_stop_status: lifecycle.RunnerStatus | None,
+    active_range: str | None = None,
+    warnings: Sequence[str] = (),
 ) -> RunSummary:
     published = results[-1].published if results else published_catchup
     return RunSummary(
@@ -633,6 +755,8 @@ def _build_run_summary(
         sum(result.diagnostic is not None for result in results),
         run_state=run_state,
         abrupt_stop_status=abrupt_stop_status,
+        active_range=active_range,
+        warnings=tuple(warnings),
     )
 
 
@@ -2057,11 +2181,14 @@ def _run_locked(
     now_fn: Callable[[], datetime],
     sleep_fn: Callable[[float], None],
     pause_poll_interval: float,
+    chapters_range: tuple[int, int] | None = None,
 ) -> RunSummary:
     lifecycle_obj: _RunLifecycle | None = None
     results: list[ChapterRunResult] = []
     published_catchup = False
     abrupt_status: lifecycle.RunnerStatus | None = None
+    final_active_range: str | None = None
+    warnings_list: list[str] = []
     try:
         try:
             glossary.load_user_overlays(paths)
@@ -2131,11 +2258,24 @@ def _run_locked(
                 if editor_input_budget is not None
                 else (meta[7] if meta[7] is not None else EDITOR_INPUT_BUDGET_TOKENS)
             )
-            active_range = str(meta[8]) if meta[8] is not None else None
+            saved_active_range = str(meta[8]) if meta[8] is not None else None
             prior_run_state = str(meta[9] or "idle")
             prior_quota_reset = meta[10]
+            max_row = conn.execute(
+                "SELECT COALESCE(MAX(chapter_num), 0) FROM chapters"
+            ).fetchone()
+            max_chapter = int(max_row[0]) if max_row is not None else 0
+            if chapters_range is not None:
+                range_start, range_end = chapters_range
+                if max_chapter < 1:
+                    raise ValueError("Book has no chapters to translate")
+                if range_end > max_chapter:
+                    raise ValueError(
+                        f"Chapter range {format_chapter_range(range_start, range_end)} "
+                        f"exceeds book chapter count {max_chapter}"
+                    )
             if no_review:
-                pending = [
+                unfinished = [
                     row[0]
                     for row in conn.execute(
                         "SELECT chapter_num FROM chapters WHERE origin != 'seed' "
@@ -2144,7 +2284,7 @@ def _run_locked(
                     )
                 ]
             else:
-                pending = [
+                unfinished = [
                     row[0]
                     for row in conn.execute(
                         "SELECT chapter_num FROM chapters WHERE origin != 'seed' "
@@ -2153,6 +2293,51 @@ def _run_locked(
                         "AND proofread_status = 'pending')) ORDER BY chapter_num"
                     )
                 ]
+            effective_range_start: int | None = None
+            if chapters_range is not None:
+                range_start, range_end = chapters_range
+                final_active_range = format_chapter_range(range_start, range_end)
+                pending = [
+                    chapter_num
+                    for chapter_num in unfinished
+                    if range_start <= chapter_num <= range_end
+                ]
+                effective_range_start = range_start
+            elif saved_active_range is not None:
+                try:
+                    saved_start, saved_end = parse_chapter_range(saved_active_range)
+                except ValueError:
+                    saved_start = saved_end = 0
+                if saved_start > 0 and saved_end > 0:
+                    inside = [
+                        chapter_num
+                        for chapter_num in unfinished
+                        if saved_start <= chapter_num <= saved_end
+                    ]
+                    if inside:
+                        pending = inside
+                        final_active_range = saved_active_range
+                        effective_range_start = saved_start
+                    else:
+                        pending = unfinished
+                        final_active_range = None
+                else:
+                    pending = unfinished
+                    final_active_range = None
+            else:
+                pending = unfinished
+                final_active_range = None
+            if effective_range_start is not None and effective_range_start > 1:
+                prior_memory = conn.execute(
+                    "SELECT COUNT(*) FROM chapters WHERE chapter_num < ? "
+                    "AND (origin = 'seed' OR translation_status IN ('translated', 'seeded'))",
+                    (effective_range_start,),
+                ).fetchone()[0]
+                if prior_memory == 0:
+                    warnings_list.append(
+                        f"Starting at chapter {effective_range_start} without prior committed "
+                        "or seeded chapters; earlier story memory may be missing"
+                    )
         if not translation_model:
             raise ValueError("Translation requires --translation-model")
         prior_status = (
@@ -2164,11 +2349,18 @@ def _run_locked(
                 now_fn=now_fn,
                 sleep_fn=sleep_fn,
                 pause_poll_interval=pause_poll_interval,
-                active_range=active_range,
+                active_range=final_active_range,
             )
         else:
-            lifecycle_obj.active_range = active_range
+            lifecycle_obj.active_range = final_active_range
         lifecycle_obj.chapter_num = pending[0] if pending else None
+        for warning_text in warnings_list:
+            lifecycle_obj.log(
+                stage="startup",
+                outcome="advisory",
+                reason=warning_text,
+                message=warning_text,
+            )
         if prior_run_state == "running":
             abrupt_status = prior_status
             abrupt_chapter = (
@@ -2203,14 +2395,15 @@ def _run_locked(
             with closing(store.open_writer(paths.db_path)) as conn, store.write_transaction(conn):
                 conn.execute(
                     "UPDATE book_meta SET translation_model = ?, editor_model = ?, "
-                    "cheap_model = ?, target_lang = ?, no_review = ?, run_state = 'running', "
-                    "quota_reset_at = NULL WHERE id = 1",
+                    "cheap_model = ?, target_lang = ?, no_review = ?, active_range = ?, "
+                    "run_state = 'running', quota_reset_at = NULL WHERE id = 1",
                     (
                         translation_model,
                         editor_model,
                         cheap_model,
                         target_lang,
                         int(no_review),
+                        final_active_range,
                     ),
                 )
                 store.update_book_budgets(
@@ -2276,6 +2469,8 @@ def _run_locked(
                 target_lang=target_lang,
                 run_state="idle",
                 abrupt_stop_status=abrupt_status,
+                active_range=final_active_range,
+                warnings=warnings_list,
             )
         except _PauseRequested:
             return _build_run_summary(
@@ -2285,6 +2480,8 @@ def _run_locked(
                 target_lang=target_lang,
                 run_state="paused",
                 abrupt_stop_status=abrupt_status,
+                active_range=final_active_range,
+                warnings=warnings_list,
             )
         except RunnerHaltError:
             lifecycle_obj._write_status("halted")
@@ -2326,6 +2523,7 @@ def run_translation(
     now_fn: Callable[[], datetime] | None = None,
     sleep_fn: Callable[[float], None] | None = None,
     pause_poll_interval: float = PAUSE_POLL_INTERVAL_SECONDS,
+    chapters_range: str | None = None,
 ) -> RunSummary:
     if input_budget is not None and input_budget <= 0:
         raise ValueError("input_budget must be greater than zero")
@@ -2335,6 +2533,9 @@ def run_translation(
         raise ValueError("editor_input_budget must be greater than zero")
     if repair_input_budget <= 0:
         raise ValueError("repair_input_budget must be greater than zero")
+    parsed_chapters_range = (
+        parse_chapter_range(chapters_range) if chapters_range is not None else None
+    )
     paths = store.WorkspacePaths.for_book(book_path)
     if not paths.db_path.is_file() and not translation_model:
         raise ValueError("New books require --translation-model")
@@ -2358,4 +2559,5 @@ def run_translation(
             now_fn=effective_now,
             sleep_fn=effective_sleep,
             pause_poll_interval=pause_poll_interval,
+            chapters_range=parsed_chapters_range,
         )
